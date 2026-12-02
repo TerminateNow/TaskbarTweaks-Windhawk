@@ -2,7 +2,7 @@
 // @id              taskbar-app-folders
 // @name            Taskbar App Folders
 // @description     Group pinned taskbar apps into folders that open a menu of their apps when clicked (Windows 11)
-// @version         1.14
+// @version         1.15
 // @author          TerminateNow
 // @github          https://github.com/TerminateNow
 // @include         explorer.exe
@@ -123,6 +123,33 @@ where your pinned apps sit when they're closed. A newly opened app goes at
 the end of the open apps, and an app keeps its place for as long as it's
 open.
 
+## Floating dock
+
+Turn on **Floating dock** to show the taskbar as floating rounded docks around
+its icons instead of a full-width bar: one around Start and your apps, and one
+around the system tray. With **Keep open apps apart from pinned apps**, the
+pinned apps and the open apps each get their own dock. The docks grow and
+shrink as apps open and close.
+
+**Dock background** sets what the docks look like:
+
+* **Windows default**: the taskbar's own background, which follows Windows'
+  Transparency effects setting and light or dark mode.
+* **Acrylic**: blurred, tinted with **Dock color** at **Dock color opacity**.
+* **Blur**: blurred, without a tint.
+* **Translucent color**: **Dock color** at **Dock color opacity**, without a
+  blur.
+* **Solid color**: **Dock color**. Use #AARRGGBB to make it see-through.
+* **Clear**: no background, only the icons.
+
+Like Windows' own taskbar, Acrylic and Blur show **Dock color** without a blur
+while Transparency effects are off.
+
+**Dock spacing** is the space above and below the docks, and **Dock corner
+radius** rounds their corners. The taskbar keeps its size, so the space around
+the docks is still the taskbar: clicking there doesn't reach the windows or
+desktop behind it.
+
 ## Browsers with pinned web apps (PWAs)
 
 A web app (PWA) installed from a browser such as Helium or Chrome runs in the
@@ -235,6 +262,39 @@ Any of those values can be used in the folder's app list. Lines like
   $description: >-
     Draws a | line at the end of the pinned apps and folders. Needs Keep open
     apps apart from pinned apps.
+- dock: false
+  $name: Floating dock
+  $description: >-
+    Shows the taskbar as floating rounded docks around its icons instead of a
+    full-width bar: one around Start and the apps (with Keep open apps apart
+    from pinned apps, one for the pinned apps and one for the open apps), and
+    one around the system tray. The docks grow and shrink as apps open and
+    close.
+- dockBackground: windows
+  $name: Dock background
+  $options:
+  - windows: Windows default (follows Transparency effects)
+  - acrylic: Acrylic (blurred and tinted)
+  - blur: Blur (no tint)
+  - translucent: Translucent color
+  - solid: Solid color
+  - clear: Clear (no background)
+- dockColor: "#202020"
+  $name: Dock color
+  $description: >-
+    The tint of Acrylic, or the color of Translucent and Solid, as #RRGGBB or
+    #AARRGGBB.
+- dockOpacity: 60
+  $name: Dock color opacity
+  $description: How strong the color is, from 0 to 100, for Acrylic and Translucent.
+- dockGap: 4
+  $name: Dock spacing
+  $description: >-
+    Space between the docks and the top and bottom of the taskbar, in pixels at
+    100% scaling.
+- dockCornerRadius: 12
+  $name: Dock corner radius
+  $description: In pixels at 100% scaling.
 - pwaMode: closed
   $name: PWA mode behavior
   $description: >-
@@ -294,6 +354,7 @@ Any of those values can be used in the folder's app list. Lines like
 #include <winrt/Windows.UI.Xaml.Input.h>
 #include <winrt/Windows.UI.Xaml.Media.Imaging.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
+#include <winrt/Windows.UI.Xaml.Shapes.h>
 #include <winrt/Windows.UI.Xaml.h>
 #include <winrt/Windows.UI.h>
 #include <winrt/base.h>
@@ -331,6 +392,11 @@ constexpr double kSeparatorWidth = 2;
 constexpr double kSeparatorPadding = 8;
 constexpr double kSeparatorHeightRatio = 0.45;
 constexpr double kSeparatorOpacity = 0.55;
+
+// Floating dock: space around the icons inside a dock, and the smallest
+// space between two docks (icons closer than that share one), in DIPs.
+constexpr double kDockPadding = 4;
+constexpr double kDockMinGap = 8;
 
 constexpr UINT kCmdLaunchBase = 1000;
 constexpr UINT kCmdRemoveBase = 2000;
@@ -421,6 +487,13 @@ struct Settings {
     // pinned apps.
     bool separateRunning = false;
     bool pinnedSeparator = false;
+    // Floating dock.
+    bool dock = false;
+    std::wstring dockBackground;
+    winrt::Windows::UI::Color dockColor{0xFF, 0x20, 0x20, 0x20};
+    double dockOpacity = 0.6;
+    double dockGap = 4;
+    double dockCornerRadius = 12;
 };
 
 Settings g_settings;
@@ -821,6 +894,30 @@ std::wstring NormalizeAppEntry(const std::wstring& entry) {
     return ToLower(result);
 }
 
+// #RRGGBB or #AARRGGBB.
+std::optional<winrt::Windows::UI::Color> ParseColor(std::wstring_view text) {
+    std::wstring value = Trim(text);
+    if (!value.empty() && value[0] == L'#') {
+        value.erase(0, 1);
+    }
+    if (value.size() != 6 && value.size() != 8) {
+        return std::nullopt;
+    }
+    if (value.find_first_not_of(L"0123456789abcdefABCDEF") !=
+        std::wstring::npos) {
+        return std::nullopt;
+    }
+
+    uint32_t number = static_cast<uint32_t>(wcstoul(value.c_str(), nullptr, 16));
+    if (value.size() == 6) {
+        number |= 0xFF000000;
+    }
+    return winrt::Windows::UI::Color{static_cast<uint8_t>(number >> 24),
+                                     static_cast<uint8_t>(number >> 16),
+                                     static_cast<uint8_t>(number >> 8),
+                                     static_cast<uint8_t>(number)};
+}
+
 Settings LoadSettings() {
     Settings settings;
 
@@ -873,6 +970,17 @@ Settings LoadSettings() {
 
     settings.separateRunning = Wh_GetIntSetting(L"separateRunning") != 0;
     settings.pinnedSeparator = Wh_GetIntSetting(L"pinnedSeparator") != 0;
+
+    settings.dock = Wh_GetIntSetting(L"dock") != 0;
+    settings.dockBackground = Trim(GetStringSetting(L"dockBackground"));
+    if (auto color = ParseColor(GetStringSetting(L"dockColor"))) {
+        settings.dockColor = *color;
+    }
+    settings.dockOpacity =
+        std::clamp(Wh_GetIntSetting(L"dockOpacity"), 0, 100) / 100.0;
+    settings.dockGap = std::clamp(Wh_GetIntSetting(L"dockGap"), 0, 20);
+    settings.dockCornerRadius =
+        std::clamp(Wh_GetIntSetting(L"dockCornerRadius"), 0, 40);
 
     return settings;
 }
@@ -3696,6 +3804,18 @@ struct SectionsTaskbar {
     winrt::weak_ref<wuxc::Border> separator;
     std::vector<DrawnFolder> drawnFolders;
     bool loggedCentered = false;
+
+    // Floating dock: the taskbar's own background, hidden, with the opacity
+    // to give back, and the docks drawn behind the icons instead.
+    struct HiddenBackground {
+        winrt::weak_ref<wux::FrameworkElement> element;
+        double originalOpacity = 1;
+    };
+    std::vector<HiddenBackground> hiddenBackgrounds;
+    winrt::weak_ref<wux::FrameworkElement> backgroundFill;
+    winrt::weak_ref<wux::FrameworkElement> backgroundStroke;
+    winrt::weak_ref<wuxc::Panel> dockParent;
+    winrt::weak_ref<wuxc::Canvas> dockCanvas;
 };
 
 std::vector<std::unique_ptr<SectionsTaskbar>> g_sectionsTaskbars;
@@ -4413,6 +4533,21 @@ std::vector<double> ApplyRunningDrag(std::vector<SectionItem> const& items,
     return lefts;
 }
 
+wux::FrameworkElement FindTrayFrame(SectionsTaskbar& taskbar,
+                                   wux::FrameworkElement const& root) {
+    auto trayFrame = taskbar.trayFrame.get();
+    if (!trayFrame && !taskbar.trayLookedUp) {
+        taskbar.trayLookedUp = true;
+        trayFrame =
+            FindDescendantByClassName(root, L"SystemTray.SystemTrayFrame");
+        taskbar.trayFrame = trayFrame ? winrt::make_weak(trayFrame) : nullptr;
+    }
+    if (trayFrame && trayFrame.XamlRoot() != root.XamlRoot()) {
+        return nullptr;
+    }
+    return trayFrame;
+}
+
 void ArrangeSections(SectionsTaskbar& taskbar) {
     if (g_unloading || g_arrangingSections) {
         return;
@@ -4584,13 +4719,7 @@ void ArrangeSections(SectionsTaskbar& taskbar) {
     double centerX = rootWidth / 2 - originX;
     double limitX = rootWidth - originX;
 
-    auto trayFrame = taskbar.trayFrame.get();
-    if (!trayFrame && !taskbar.trayLookedUp) {
-        taskbar.trayLookedUp = true;
-        trayFrame =
-            FindDescendantByClassName(root, L"SystemTray.SystemTrayFrame");
-        taskbar.trayFrame = trayFrame ? winrt::make_weak(trayFrame) : nullptr;
-    }
+    auto trayFrame = FindTrayFrame(taskbar, root);
     if (trayFrame && trayFrame.XamlRoot() == root.XamlRoot()) {
         double trayX =
             trayFrame.TransformToVisual(root).TransformPoint({0, 0}).X;
@@ -4701,6 +4830,334 @@ void ArrangeSections(SectionsTaskbar& taskbar) {
     finish();
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Floating dock (dock)
+//
+// The taskbar's own full-width background (BackgroundFill and BackgroundStroke
+// in Taskbar.TaskbarBackground) is hidden, and rounded Borders are drawn behind
+// the icons instead, in a canvas added first to the repeater's parent panel:
+// one around each group of icons that are next to each other (the row of
+// buttons, the open apps when they're kept apart, the system tray). They're
+// fitted to the buttons as drawn, after every layout pass, so they grow as
+// apps open. Their brush is the hidden background's own by default, so they
+// look like the taskbar and follow its transparency setting.
+
+wux::Media::Brush ElementBrush(wux::FrameworkElement const& element) {
+    if (!element) {
+        return nullptr;
+    }
+    if (auto shape = element.try_as<wux::Shapes::Shape>()) {
+        return shape.Fill() ? shape.Fill() : shape.Stroke();
+    }
+    if (auto border = element.try_as<wuxc::Border>()) {
+        return border.Background();
+    }
+    if (auto panel = element.try_as<wuxc::Panel>()) {
+        return panel.Background();
+    }
+    if (auto control = element.try_as<wuxc::Control>()) {
+        return control.Background();
+    }
+    return nullptr;
+}
+
+void FindTaskbarBackground(SectionsTaskbar& taskbar,
+                           wux::FrameworkElement const& root) {
+    if (taskbar.backgroundFill.get()) {
+        return;
+    }
+
+    auto xamlRoot = root.XamlRoot();
+    auto content = xamlRoot ? xamlRoot.Content() : nullptr;
+    auto background = content ? FindDescendantByClassName(
+                                    content, L"Taskbar.TaskbarBackground")
+                              : nullptr;
+    if (!background) {
+        return;
+    }
+
+    std::vector<wux::DependencyObject> queue{background};
+    for (size_t i = 0; i < queue.size() && i < 64; i++) {
+        if (auto element = queue[i].try_as<wux::FrameworkElement>()) {
+            if (element.Name() == L"BackgroundFill") {
+                taskbar.backgroundFill = winrt::make_weak(element);
+            } else if (element.Name() == L"BackgroundStroke") {
+                taskbar.backgroundStroke = winrt::make_weak(element);
+            }
+        }
+        int count = wux::Media::VisualTreeHelper::GetChildrenCount(queue[i]);
+        for (int j = 0; j < count; j++) {
+            queue.push_back(wux::Media::VisualTreeHelper::GetChild(queue[i], j));
+        }
+    }
+
+    if (!taskbar.backgroundFill.get()) {
+        Wh_Log(L"Taskbar background not found, the dock has no Windows "
+               L"default background");
+    }
+}
+
+void HideTaskbarBackground(SectionsTaskbar& taskbar) {
+    for (auto const& weak : {taskbar.backgroundFill, taskbar.backgroundStroke}) {
+        auto element = weak.get();
+        if (!element) {
+            continue;
+        }
+
+        bool tracked = false;
+        for (auto const& hidden : taskbar.hiddenBackgrounds) {
+            if (hidden.element.get() == element) {
+                tracked = true;
+            }
+        }
+        if (!tracked) {
+            taskbar.hiddenBackgrounds.push_back(
+                {winrt::make_weak(element), element.Opacity()});
+        }
+        if (element.Opacity() != 0) {
+            element.Opacity(0);
+        }
+    }
+}
+
+void RemoveDock(SectionsTaskbar& taskbar) {
+    for (auto const& hidden : taskbar.hiddenBackgrounds) {
+        if (auto element = hidden.element.get()) {
+            Guarded([&] { element.Opacity(hidden.originalOpacity); });
+        }
+    }
+    taskbar.hiddenBackgrounds.clear();
+
+    auto parent = taskbar.dockParent.get();
+    auto canvas = taskbar.dockCanvas.get();
+    if (parent && canvas) {
+        Guarded([&] {
+            uint32_t index;
+            if (parent.Children().IndexOf(canvas, index)) {
+                parent.Children().RemoveAt(index);
+            }
+        });
+    }
+    taskbar.dockParent = nullptr;
+    taskbar.dockCanvas = nullptr;
+}
+
+// The brush of the docks, from the settings, made once per settings load.
+wux::Media::Brush g_dockBrush{nullptr};
+bool g_dockBrushMade = false;
+
+wux::Media::Brush DockBrush(SectionsTaskbar& taskbar) {
+    std::wstring const& style = g_settings.dockBackground;
+    if (style == L"clear") {
+        return nullptr;
+    }
+    if (style.empty() || style == L"windows") {
+        // The taskbar's own, which Windows changes with the theme and
+        // Transparency effects.
+        return ElementBrush(taskbar.backgroundFill.get());
+    }
+
+    if (g_dockBrushMade) {
+        return g_dockBrush;
+    }
+    g_dockBrushMade = true;
+
+    auto color = g_settings.dockColor;
+    double opacity = g_settings.dockOpacity;
+    if (style == L"acrylic" || style == L"blur") {
+        wux::Media::AcrylicBrush brush;
+        brush.BackgroundSource(wux::Media::AcrylicBackgroundSource::HostBackdrop);
+        brush.TintColor(color);
+        brush.TintOpacity(style == L"blur" ? 0 : opacity);
+        if (style == L"blur") {
+            brush.TintLuminosityOpacity(0.0);
+        }
+        // Used when Transparency effects are off, as Windows does.
+        auto fallback = color;
+        fallback.A = 0xFF;
+        brush.FallbackColor(fallback);
+        g_dockBrush = brush;
+    } else if (style == L"translucent") {
+        color.A = static_cast<uint8_t>(std::lround(color.A * opacity));
+        g_dockBrush = wux::Media::SolidColorBrush(color);
+    } else {
+        g_dockBrush = wux::Media::SolidColorBrush(color);
+    }
+    return g_dockBrush;
+}
+
+wuxc::Canvas EnsureDockCanvas(SectionsTaskbar& taskbar,
+                              wux::FrameworkElement const& root) {
+    auto canvas = taskbar.dockCanvas.get();
+    if (canvas && wux::Media::VisualTreeHelper::GetParent(canvas)) {
+        return canvas;
+    }
+
+    auto parent = root.try_as<wuxc::Panel>();
+    if (!parent) {
+        return nullptr;
+    }
+
+    // First in the panel, so that it's drawn behind everything in it.
+    canvas = wuxc::Canvas();
+    canvas.IsHitTestVisible(false);
+    canvas.HorizontalAlignment(wux::HorizontalAlignment::Left);
+    canvas.VerticalAlignment(wux::VerticalAlignment::Top);
+    parent.Children().InsertAt(0, canvas);
+
+    taskbar.dockParent = winrt::make_weak(parent);
+    taskbar.dockCanvas = winrt::make_weak(canvas);
+    return canvas;
+}
+
+bool g_updatingDock = false;
+
+void UpdateDock(SectionsTaskbar& taskbar) {
+    if (g_unloading || g_updatingDock) {
+        return;
+    }
+
+    if (!g_settings.dock) {
+        if (taskbar.dockCanvas.get() || !taskbar.hiddenBackgrounds.empty()) {
+            RemoveDock(taskbar);
+        }
+        return;
+    }
+
+    auto repeater = taskbar.repeater.get();
+    auto root = repeater ? wux::Media::VisualTreeHelper::GetParent(repeater)
+                               .try_as<wux::FrameworkElement>()
+                         : nullptr;
+    if (!root) {
+        return;
+    }
+
+    double rootWidth = root.ActualWidth();
+    double rootHeight = root.ActualHeight();
+    if (rootWidth <= 0 || rootHeight <= 0 || rootHeight > rootWidth) {
+        RemoveDock(taskbar);
+        return;
+    }
+
+    g_updatingDock = true;
+    struct UpdatingGuard {
+        ~UpdatingGuard() { g_updatingDock = false; }
+    } updatingGuard;
+
+    FindTaskbarBackground(taskbar, root);
+    HideTaskbarBackground(taskbar);
+
+    // What's drawn in the row, in the parent's coordinates: the repeater's
+    // buttons (not the ones kept for reuse, which are laid out off it),
+    // folders the mod draws, and the system tray.
+    std::vector<std::pair<double, double>> spans;
+    auto addSpan = [&](wux::FrameworkElement const& element) {
+        if (!element || element.Visibility() != wux::Visibility::Visible) {
+            return;
+        }
+        double width = element.ActualWidth();
+        double height = element.ActualHeight();
+        if (width <= 0 || height <= 0) {
+            return;
+        }
+        auto bounds = element.TransformToVisual(root).TransformBounds(
+            {0, 0, static_cast<float>(width), static_cast<float>(height)});
+        if (bounds.X + bounds.Width <= 0 || bounds.X >= rootWidth) {
+            return;
+        }
+        spans.emplace_back(bounds.X, bounds.X + bounds.Width);
+    };
+
+    int count = wux::Media::VisualTreeHelper::GetChildrenCount(repeater);
+    for (int i = 0; i < count; i++) {
+        addSpan(wux::Media::VisualTreeHelper::GetChild(repeater, i)
+                    .try_as<wux::FrameworkElement>());
+    }
+    for (auto const& drawn : taskbar.drawnFolders) {
+        addSpan(drawn.element.get());
+    }
+    addSpan(FindTrayFrame(taskbar, root));
+
+    std::sort(spans.begin(), spans.end());
+
+    // Icons closer than this share a dock.
+    double padding = kDockPadding;
+    std::vector<std::pair<double, double>> docks;
+    for (auto const& span : spans) {
+        if (!docks.empty() &&
+            span.first - docks.back().second < 2 * padding + kDockMinGap) {
+            docks.back().second = std::max(docks.back().second, span.second);
+        } else {
+            docks.push_back(span);
+        }
+    }
+
+    auto canvas = EnsureDockCanvas(taskbar, root);
+    if (!canvas) {
+        return;
+    }
+
+    // Positions are in the parent's coordinates; the canvas may not start at
+    // its top left.
+    auto canvasOrigin =
+        canvas.TransformToVisual(root).TransformPoint({0, 0});
+
+    auto brush = DockBrush(taskbar);
+    auto strokeBrush = brush ? ElementBrush(taskbar.backgroundStroke.get())
+                             : nullptr;
+    double gap = g_settings.dockGap;
+    double top = gap;
+    double height = std::max(0.0, rootHeight - 2 * gap);
+    double radius = std::min(g_settings.dockCornerRadius, height / 2);
+
+    auto children = canvas.Children();
+    while (children.Size() > docks.size()) {
+        children.RemoveAtEnd();
+    }
+    while (children.Size() < docks.size()) {
+        wuxc::Border border;
+        border.IsHitTestVisible(false);
+        children.Append(border);
+    }
+
+    for (size_t i = 0; i < docks.size(); i++) {
+        auto border = children.GetAt(static_cast<uint32_t>(i)).as<wuxc::Border>();
+        double left = std::max(gap, std::round(docks[i].first - padding));
+        double right =
+            std::min(rootWidth - gap, std::round(docks[i].second + padding));
+        double width = std::max(0.0, right - left);
+        double canvasLeft = left - canvasOrigin.X;
+        double canvasTop = top - canvasOrigin.Y;
+
+        if (wuxc::Canvas::GetLeft(border) != canvasLeft) {
+            wuxc::Canvas::SetLeft(border, canvasLeft);
+        }
+        if (wuxc::Canvas::GetTop(border) != canvasTop) {
+            wuxc::Canvas::SetTop(border, canvasTop);
+        }
+        if (border.Width() != width) {
+            border.Width(width);
+        }
+        if (border.Height() != height) {
+            border.Height(height);
+        }
+        auto cornerRadius = border.CornerRadius();
+        if (cornerRadius.TopLeft != radius) {
+            border.CornerRadius(
+                wux::CornerRadius{radius, radius, radius, radius});
+        }
+        if (border.Background() != brush) {
+            border.Background(brush);
+        }
+        // The taskbar's top line, as an outline.
+        if (border.BorderBrush() != strokeBrush) {
+            border.BorderBrush(strokeBrush);
+            border.BorderThickness(strokeBrush ? wux::Thickness{1, 1, 1, 1}
+                                               : wux::Thickness{});
+        }
+    }
+}
+
 void TearDownSections() {
     for (auto& taskbar : g_sectionsTaskbars) {
         Guarded([&] {
@@ -4710,6 +5167,7 @@ void TearDownSections() {
             }
         });
         Guarded([&] { RemoveOverlay(*taskbar); });
+        Guarded([&] { RemoveDock(*taskbar); });
     }
     g_sectionsTaskbars.clear();
 
@@ -4720,7 +5178,7 @@ void TearDownSections() {
 }
 
 void ArrangeAllSections() {
-    bool needed = g_settings.separateRunning;
+    bool needed = g_settings.separateRunning || g_settings.dock;
     for (auto& button : g_buttons) {
         if (button->carriesFolder) {
             needed = true;
@@ -4741,6 +5199,7 @@ void ArrangeAllSections() {
             return false;
         }
         Guarded([&] { RemoveOverlay(*taskbar); });
+        Guarded([&] { RemoveDock(*taskbar); });
         return true;
     });
 
@@ -4765,6 +5224,7 @@ void ArrangeAllSections() {
                                     if (auto* taskbar =
                                             FindSectionsTaskbar(repeaterKey)) {
                                         ArrangeSections(*taskbar);
+                                        UpdateDock(*taskbar);
                                     }
                                 });
                             });
@@ -4782,6 +5242,7 @@ void ArrangeAllSections() {
 
     for (auto& taskbar : g_sectionsTaskbars) {
         Guarded([&] { ArrangeSections(*taskbar); });
+        Guarded([&] { UpdateDock(*taskbar); });
     }
 }
 
@@ -5385,6 +5846,8 @@ void UninitializeForCurrentThread() {
     Guarded([] { HideFolderMenu(); });
     g_runningDrag = RunningDrag{};
     Guarded([] { TearDownSections(); });
+    g_dockBrush = nullptr;
+    g_dockBrushMade = false;
 
     for (auto& button : g_buttons) {
         DetachButton(button.get());
@@ -5950,6 +6413,8 @@ void Wh_ModSettingsChanged() {
                 g_settings = LoadSettings();
                 PruneRemovedApps();
                 g_folderIcons.clear();
+                g_dockBrush = nullptr;
+                g_dockBrushMade = false;
                 // Re-read app details too, e.g. for an app pinned since.
                 g_appInfoCache.clear();
                 g_pinnedShortcutsLoadTime = 0;
