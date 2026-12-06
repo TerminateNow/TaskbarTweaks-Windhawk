@@ -2,7 +2,7 @@
 // @id              taskbar-app-folders
 // @name            Taskbar App Folders
 // @description     Group pinned taskbar apps into folders that open a menu of their apps when clicked (Windows 11)
-// @version         1.18
+// @version         1.19
 // @author          TerminateNow
 // @github          https://github.com/TerminateNow
 // @include         explorer.exe
@@ -156,10 +156,13 @@ The taskbar keeps its size, so by default the space around the docks is still
 the taskbar. Turn on **Click through around the dock** to let clicks there
 reach the windows and desktop behind it. Right-clicking that space showed the
 taskbar's menu (Task Manager, Taskbar settings), so with the option on,
-right-click the arrow that shows hidden tray icons (^) instead. It's Windows'
-own menu once the taskbar has opened it itself since Explorer started (for
-example from a right-click inside a dock, next to its icons), and otherwise a
-copy of it with those two items. On several monitors of the same size, a
+right-click the arrow that shows hidden tray icons (^), or the thin strip along
+the bottom of the screen that stays part of the taskbar (**Clickable strip at
+the bottom**, 2 pixels by default). The arrow opens Windows' own menu, with
+any items other mods add to it, once the taskbar has opened that menu itself
+since Explorer started (for example from the bottom strip, or a right-click
+inside a dock, next to its icons), and otherwise a copy of it with those two
+items. On several monitors of the same size, a
 taskbar starts clicking through once the pointer has moved over its icons.
 
 ## Browsers with pinned web apps (PWAs)
@@ -289,6 +292,12 @@ Any of those values can be used in the folder's app list. Lines like
     behind the taskbar. The taskbar's own menu (Task Manager, Taskbar
     settings) then opens by right-clicking the arrow that shows hidden tray
     icons. Needs Floating dock.
+- dockClickThroughEdge: 2
+  $name: Clickable strip at the bottom
+  $description: >-
+    With Click through around the dock, a strip this many pixels high along
+    the bottom of the screen stays the taskbar, so right-clicking it still
+    opens the taskbar's menu. 0 for none.
 - dockTray: true
   $name: Dock for the system tray
   $description: >-
@@ -537,6 +546,7 @@ struct Settings {
     bool dock = false;
     bool dockTray = true;
     bool dockClickThrough = false;
+    int dockClickThroughEdge = 2;
     std::wstring dockBackground;
     winrt::Windows::UI::Color dockColor{0xFF, 0x20, 0x20, 0x20};
     double dockOpacity = 0.6;
@@ -1023,6 +1033,8 @@ Settings LoadSettings() {
     settings.dock = Wh_GetIntSetting(L"dock") != 0;
     settings.dockTray = Wh_GetIntSetting(L"dockTray") != 0;
     settings.dockClickThrough = Wh_GetIntSetting(L"dockClickThrough") != 0;
+    settings.dockClickThroughEdge =
+        std::clamp(Wh_GetIntSetting(L"dockClickThroughEdge"), 0, 20);
     settings.dockBackground = Trim(GetStringSetting(L"dockBackground"));
     if (auto color = ParseColor(GetStringSetting(L"dockColor"))) {
         settings.dockColor = *color;
@@ -5627,9 +5639,18 @@ void ApplyClickThrough(SectionsTaskbar& taskbar,
     // With auto-hide, the hidden taskbar is shown again from its top edge,
     // the part left on the screen.
     APPBARDATA appBar{sizeof(appBar)};
+    LONG windowWidth = windowRect.right - windowRect.left;
+    LONG windowHeight = windowRect.bottom - windowRect.top;
     if (!shapes.empty() &&
         (SHAppBarMessage(ABM_GETSTATE, &appBar) & ABS_AUTOHIDE)) {
-        shapes.push_back({0, 0, windowRect.right - windowRect.left, 2, 0});
+        shapes.push_back({0, 0, windowWidth, 2, 0});
+    }
+
+    // A strip along the bottom of the screen that stays the taskbar, for
+    // right-clicking its empty space (dockClickThroughEdge, in pixels).
+    LONG edge = std::min<LONG>(g_settings.dockClickThroughEdge, windowHeight);
+    if (!shapes.empty() && edge > 0) {
+        shapes.push_back({0, windowHeight - edge, windowWidth, windowHeight, 0});
     }
 
     if (shapes.empty()) {
@@ -5694,6 +5715,14 @@ using ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_t =
 ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_t
     ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Original;
 
+// The functions' own addresses, to call them for the chevron. Calling the
+// _Original trampolines would skip hooks other mods put on them after this
+// one, such as mods that add items to the menu.
+ContextMenus_ShowTaskbarSettingsContextMenu_t
+    ContextMenus_ShowTaskbarSettingsContextMenu_Entry;
+ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_t
+    ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Entry;
+
 struct TaskbarMenuCall {
     bool captured = false;
     wf::IInspectable taskbarSettings{nullptr};
@@ -5711,8 +5740,11 @@ void __cdecl ContextMenus_ShowTaskbarSettingsContextMenu_Hook(
         // pointer.
         void* abi = taskbarSettings ? *static_cast<void**>(taskbarSettings)
                                     : nullptr;
-        if (abi) {
+        // The chevron's own calls pass the kept object back in.
+        if (abi && abi != winrt::get_abi(g_taskbarMenuCall.taskbarSettings)) {
             winrt::copy_from_abi(g_taskbarMenuCall.taskbarSettings, abi);
+        }
+        if (abi) {
             g_taskbarMenuCall.options = options;
             g_taskbarMenuCall.captured = true;
         }
@@ -5773,17 +5805,23 @@ void OnChevronContextRequested(wux::FrameworkElement const& chevron,
     }
     args.Handled(true);
 
+    // Through the functions' own entry, so that every mod's hook on them
+    // runs (this one's included, which keeps the arguments again).
     if (g_taskbarMenuCall.captured) {
-        if (ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Original) {
-            ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Original(
+        if (ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Original &&
+            ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Entry) {
+            ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Entry(
                 chevron, args, g_taskbarMenuCall.options);
             return;
         }
         if (ContextMenus_ShowTaskbarSettingsContextMenu_Original &&
+            ContextMenus_ShowTaskbarSettingsContextMenu_Entry &&
             g_taskbarMenuCall.taskbarSettings) {
-            ContextMenus_ShowTaskbarSettingsContextMenu_Original(
-                chevron, &g_taskbarMenuCall.taskbarSettings, args,
-                g_taskbarMenuCall.options);
+            // A copy, so that the hook keeping it doesn't replace what's
+            // passed.
+            wf::IInspectable taskbarSettings = g_taskbarMenuCall.taskbarSettings;
+            ContextMenus_ShowTaskbarSettingsContextMenu_Entry(
+                chevron, &taskbarSettings, args, g_taskbarMenuCall.options);
             return;
         }
     }
@@ -7444,7 +7482,32 @@ bool HookTaskbarViewSymbols(HMODULE module) {
         },
     };
 
-    return WindhawkUtils::HookSymbols(module, hooks, ARRAYSIZE(hooks));
+    if (!WindhawkUtils::HookSymbols(module, hooks, ARRAYSIZE(hooks))) {
+        return false;
+    }
+
+    // The menu functions' own addresses (no hook), for calling them through
+    // every mod's hook.
+    WindhawkUtils::SYMBOL_HOOK entries[] = {
+        {
+            {LR"(void __cdecl winrt::Taskbar::implementation::ContextMenus::ShowTaskbarSettingsContextMenu(struct winrt::Windows::UI::Xaml::FrameworkElement const &,struct winrt::WindowsUdk::UI::Shell::TaskbarSettings const &,struct winrt::Windows::UI::Xaml::Input::ContextRequestedEventArgs const &,unsigned __int64))"},
+            &ContextMenus_ShowTaskbarSettingsContextMenu_Entry,
+            nullptr,
+            true,
+        },
+        {
+            {LR"(void __cdecl winrt::Taskbar::implementation::ContextMenus::ShowTaskbarSettingsContextMenu(struct winrt::Windows::UI::Xaml::FrameworkElement const &,struct winrt::Windows::UI::Xaml::Input::ContextRequestedEventArgs const &,unsigned __int64))"},
+            &ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Entry,
+            nullptr,
+            true,
+        },
+    };
+    if (!WindhawkUtils::HookSymbols(module, entries, ARRAYSIZE(entries))) {
+        Wh_Log(L"Couldn't find the taskbar menu's address, the tray "
+               L"chevron opens a copy of it");
+    }
+
+    return true;
 }
 
 HMODULE GetTaskbarViewModuleHandle() {
