@@ -2,7 +2,7 @@
 // @id              taskbar-app-folders
 // @name            Taskbar App Folders
 // @description     Group pinned taskbar apps into folders that open a menu of their apps when clicked (Windows 11)
-// @version         1.15
+// @version         1.16
 // @author          TerminateNow
 // @github          https://github.com/TerminateNow
 // @include         explorer.exe
@@ -135,15 +135,18 @@ shrink as apps open and close.
 
 * **Windows default**: the taskbar's own background, which follows Windows'
   Transparency effects setting and light or dark mode.
-* **Acrylic**: blurred, tinted with **Dock color** at **Dock color opacity**.
-* **Blur**: blurred, without a tint.
+* **Acrylic**: what's behind the taskbar, blurred, with **Dock color** on top
+  at **Dock color opacity**. Lower the opacity to see more of the blur.
+* **Blur**: what's behind the taskbar, blurred, without a color.
 * **Translucent color**: **Dock color** at **Dock color opacity**, without a
   blur.
 * **Solid color**: **Dock color**. Use #AARRGGBB to make it see-through.
 * **Clear**: no background, only the icons.
 
-Like Windows' own taskbar, Acrylic and Blur show **Dock color** without a blur
-while Transparency effects are off.
+**Dock blur amount** sets how blurred Acrylic and Blur are. Like Windows' own
+taskbar, they show **Dock color** without a blur while Transparency effects are
+off (after changing that setting, change any mod setting, or restart Explorer,
+for the docks to follow).
 
 **Dock spacing** is the space above and below the docks, and **Dock corner
 radius** rounds their corners. The taskbar keeps its size, so the space around
@@ -274,7 +277,7 @@ Any of those values can be used in the folder's app list. Lines like
   $name: Dock background
   $options:
   - windows: Windows default (follows Transparency effects)
-  - acrylic: Acrylic (blurred and tinted)
+  - acrylic: Acrylic (blurred, tinted with Dock color)
   - blur: Blur (no tint)
   - translucent: Translucent color
   - solid: Solid color
@@ -287,6 +290,9 @@ Any of those values can be used in the folder's app list. Lines like
 - dockOpacity: 60
   $name: Dock color opacity
   $description: How strong the color is, from 0 to 100, for Acrylic and Translucent.
+- dockBlurAmount: 20
+  $name: Dock blur amount
+  $description: How strong the blur is, for Acrylic and Blur, from 1 to 60.
 - dockGap: 4
   $name: Dock spacing
   $description: >-
@@ -327,6 +333,12 @@ Any of those values can be used in the folder's app list. Lines like
 #include <wincodec.h>
 #include <xamlom.h>
 
+// For the floating dock's blur: Direct2D effect IDs and the graphics effect
+// ABI that composition effect brushes take.
+#include <initguid.h>
+#include <d2d1_1.h>
+#include <windows.graphics.effects.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <atomic>
@@ -343,6 +355,10 @@ Any of those values can be used in the folder's app list. Lines like
 
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Graphics.Effects.h>
+#include <winrt/Windows.UI.Composition.h>
+#include <winrt/Windows.UI.ViewManagement.h>
+#include <winrt/Windows.UI.Xaml.Hosting.h>
 #include <winrt/Windows.Storage.Streams.h>
 #include <winrt/Windows.UI.Input.h>
 #include <winrt/Windows.UI.Text.h>
@@ -362,6 +378,9 @@ Any of those values can be used in the folder's app list. Lines like
 namespace wf = winrt::Windows::Foundation;
 namespace wux = winrt::Windows::UI::Xaml;
 namespace wuxc = winrt::Windows::UI::Xaml::Controls;
+namespace wuc = winrt::Windows::UI::Composition;
+namespace wge = winrt::Windows::Graphics::Effects;
+namespace awge = ABI::Windows::Graphics::Effects;
 
 ////////////////////////////////////////////////////////////////////////////////
 // Constants
@@ -492,6 +511,7 @@ struct Settings {
     std::wstring dockBackground;
     winrt::Windows::UI::Color dockColor{0xFF, 0x20, 0x20, 0x20};
     double dockOpacity = 0.6;
+    double dockBlurAmount = 20;
     double dockGap = 4;
     double dockCornerRadius = 12;
 };
@@ -978,6 +998,8 @@ Settings LoadSettings() {
     }
     settings.dockOpacity =
         std::clamp(Wh_GetIntSetting(L"dockOpacity"), 0, 100) / 100.0;
+    settings.dockBlurAmount =
+        std::clamp(Wh_GetIntSetting(L"dockBlurAmount"), 1, 60);
     settings.dockGap = std::clamp(Wh_GetIntSetting(L"dockGap"), 0, 20);
     settings.dockCornerRadius =
         std::clamp(Wh_GetIntSetting(L"dockCornerRadius"), 0, 40);
@@ -4831,6 +4853,435 @@ void ArrangeSections(SectionsTaskbar& taskbar) {
 }
 
 ////////////////////////////////////////////////////////////////////////////////
+// Blur brush for the floating dock
+//
+// XAML's AcrylicBrush only shows its fallback color in the taskbar. This brush
+// blurs what's behind the element instead (composition backdrop -> Gaussian
+// blur -> tint flooded on top), like Windows 11 Taskbar Styler's WindhawkBlur.
+// The effect classes are from the Dynamic Taskbar Transparency mod (GPL-3.0),
+// based on XamlBlurBrush from TranslucentTB (GPL-3.0).
+
+template <>
+inline constexpr winrt::guid
+    winrt::impl::guid_v<winrt::impl::abi_t<wf::IPropertyValue>>{
+        winrt::impl::guid_v<wf::IPropertyValue>};
+
+typedef enum MY_D2D1_GAUSSIANBLUR_OPTIMIZATION {
+    MY_D2D1_GAUSSIANBLUR_OPTIMIZATION_SPEED = 0,
+    MY_D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED = 1,
+    MY_D2D1_GAUSSIANBLUR_OPTIMIZATION_QUALITY = 2,
+    MY_D2D1_GAUSSIANBLUR_OPTIMIZATION_FORCE_DWORD = 0xffffffff
+} MY_D2D1_GAUSSIANBLUR_OPTIMIZATION;
+
+#ifndef BUILD_WINDOWS
+namespace ABI {
+#endif
+namespace Windows {
+namespace Graphics {
+namespace Effects {
+
+typedef interface IGraphicsEffectSource IGraphicsEffectSource;
+typedef interface IGraphicsEffectD2D1Interop IGraphicsEffectD2D1Interop;
+
+typedef enum GRAPHICS_EFFECT_PROPERTY_MAPPING {
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_UNKNOWN,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_VECTORX,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_VECTORY,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_VECTORZ,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_VECTORW,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_RECT_TO_VECTOR4,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_RADIANS_TO_DEGREES,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_COLORMATRIX_ALPHA_MODE,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_COLOR_TO_VECTOR3,
+    GRAPHICS_EFFECT_PROPERTY_MAPPING_COLOR_TO_VECTOR4
+} GRAPHICS_EFFECT_PROPERTY_MAPPING;
+
+#undef INTERFACE
+#define INTERFACE IGraphicsEffectD2D1Interop
+DECLARE_INTERFACE_IID_(IGraphicsEffectD2D1Interop,
+                       IUnknown,
+                       "2FC57384-A068-44D7-A331-30982FCF7177") {
+    STDMETHOD(GetEffectId)(_Out_ GUID* id) PURE;
+    STDMETHOD(GetNamedPropertyMapping)
+    (LPCWSTR name,
+     _Out_ UINT* index,
+     _Out_ GRAPHICS_EFFECT_PROPERTY_MAPPING* mapping) PURE;
+    STDMETHOD(GetPropertyCount)(_Out_ UINT* count) PURE;
+    STDMETHOD(GetProperty)
+    (UINT index, _Outptr_ winrt::impl::abi_t<wf::IPropertyValue>** value) PURE;
+    STDMETHOD(GetSource)(UINT index,
+                         _Outptr_ IGraphicsEffectSource** source) PURE;
+    STDMETHOD(GetSourceCount)(_Out_ UINT* count) PURE;
+};
+
+}  // namespace Effects
+}  // namespace Graphics
+}  // namespace Windows
+#ifndef BUILD_WINDOWS
+}  // namespace ABI
+#endif
+
+template <>
+inline constexpr winrt::guid
+    winrt::impl::guid_v<awge::IGraphicsEffectD2D1Interop>{
+        0x2FC57384,
+        0xA068,
+        0x44D7,
+        {0xA3, 0x31, 0x30, 0x98, 0x2F, 0xCF, 0x71, 0x77}};
+
+struct CompositeEffect
+    : winrt::implements<CompositeEffect,
+                        wge::IGraphicsEffect,
+                        wge::IGraphicsEffectSource,
+                        awge::IGraphicsEffectD2D1Interop> {
+    HRESULT STDMETHODCALLTYPE GetEffectId(GUID* id) noexcept override {
+        if (!id) {
+            return E_INVALIDARG;
+        }
+        *id = CLSID_D2D1Composite;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetNamedPropertyMapping(
+        LPCWSTR name,
+        UINT* index,
+        awge::GRAPHICS_EFFECT_PROPERTY_MAPPING* mapping) noexcept override {
+        if (!name || !index || !mapping) {
+            return E_INVALIDARG;
+        }
+        if (std::wstring_view(name) == L"Mode") {
+            *index = D2D1_COMPOSITE_PROP_MODE;
+            *mapping = awge::GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            return S_OK;
+        }
+        return E_INVALIDARG;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetPropertyCount(UINT* count) noexcept override {
+        if (!count) {
+            return E_INVALIDARG;
+        }
+        *count = 1;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetProperty(
+        UINT index,
+        winrt::impl::abi_t<wf::IPropertyValue>** value) noexcept override try {
+        if (!value) {
+            return E_INVALIDARG;
+        }
+        if (index != D2D1_COMPOSITE_PROP_MODE) {
+            return E_BOUNDS;
+        }
+        *value = wf::PropertyValue::CreateUInt32(static_cast<UINT32>(Mode))
+                     .as<winrt::impl::abi_t<wf::IPropertyValue>>()
+                     .detach();
+        return S_OK;
+    } catch (...) {
+        return winrt::to_hresult();
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSource(UINT index,
+                                        awge::IGraphicsEffectSource** source)
+        noexcept override try {
+        if (!source) {
+            return E_INVALIDARG;
+        }
+        winrt::copy_to_abi(Sources.at(index), *reinterpret_cast<void**>(source));
+        return S_OK;
+    } catch (...) {
+        return winrt::to_hresult();
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSourceCount(UINT* count) noexcept override {
+        if (!count) {
+            return E_INVALIDARG;
+        }
+        *count = static_cast<UINT>(Sources.size());
+        return S_OK;
+    }
+
+    winrt::hstring Name() {
+        return name;
+    }
+
+    void Name(winrt::hstring value) {
+        name = value;
+    }
+
+    std::vector<wge::IGraphicsEffectSource> Sources;
+    D2D1_COMPOSITE_MODE Mode = D2D1_COMPOSITE_MODE_SOURCE_OVER;
+
+private:
+    winrt::hstring name = L"CompositeEffect";
+};
+
+struct FloodEffect
+    : winrt::implements<FloodEffect,
+                        wge::IGraphicsEffect,
+                        wge::IGraphicsEffectSource,
+                        awge::IGraphicsEffectD2D1Interop> {
+    HRESULT STDMETHODCALLTYPE GetEffectId(GUID* id) noexcept override {
+        if (!id) {
+            return E_INVALIDARG;
+        }
+        *id = CLSID_D2D1Flood;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetNamedPropertyMapping(
+        LPCWSTR name,
+        UINT* index,
+        awge::GRAPHICS_EFFECT_PROPERTY_MAPPING* mapping) noexcept override {
+        if (!name || !index || !mapping) {
+            return E_INVALIDARG;
+        }
+        if (std::wstring_view(name) == L"Color") {
+            *index = D2D1_FLOOD_PROP_COLOR;
+            *mapping = awge::GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            return S_OK;
+        }
+        return E_INVALIDARG;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetPropertyCount(UINT* count) noexcept override {
+        if (!count) {
+            return E_INVALIDARG;
+        }
+        *count = 1;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetProperty(
+        UINT index,
+        winrt::impl::abi_t<wf::IPropertyValue>** value) noexcept override try {
+        if (!value) {
+            return E_INVALIDARG;
+        }
+        if (index != D2D1_FLOOD_PROP_COLOR) {
+            return E_BOUNDS;
+        }
+        *value = wf::PropertyValue::CreateSingleArray({
+                     Color.R / 255.0f,
+                     Color.G / 255.0f,
+                     Color.B / 255.0f,
+                     Color.A / 255.0f,
+                 })
+                     .as<winrt::impl::abi_t<wf::IPropertyValue>>()
+                     .detach();
+        return S_OK;
+    } catch (...) {
+        return winrt::to_hresult();
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSource(UINT,
+                                        awge::IGraphicsEffectSource** source)
+        noexcept override {
+        if (!source) {
+            return E_INVALIDARG;
+        }
+        return E_BOUNDS;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSourceCount(UINT* count) noexcept override {
+        if (!count) {
+            return E_INVALIDARG;
+        }
+        *count = 0;
+        return S_OK;
+    }
+
+    winrt::hstring Name() {
+        return name;
+    }
+
+    void Name(winrt::hstring value) {
+        name = value;
+    }
+
+    winrt::Windows::UI::Color Color{};
+
+private:
+    winrt::hstring name = L"FloodEffect";
+};
+
+struct GaussianBlurEffect
+    : winrt::implements<GaussianBlurEffect,
+                        wge::IGraphicsEffect,
+                        wge::IGraphicsEffectSource,
+                        awge::IGraphicsEffectD2D1Interop> {
+    HRESULT STDMETHODCALLTYPE GetEffectId(GUID* id) noexcept override {
+        if (!id) {
+            return E_INVALIDARG;
+        }
+        *id = CLSID_D2D1GaussianBlur;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetNamedPropertyMapping(
+        LPCWSTR name,
+        UINT* index,
+        awge::GRAPHICS_EFFECT_PROPERTY_MAPPING* mapping) noexcept override {
+        if (!name || !index || !mapping) {
+            return E_INVALIDARG;
+        }
+
+        const std::wstring_view nameView(name);
+        if (nameView == L"BlurAmount") {
+            *index = D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION;
+            *mapping = awge::GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            return S_OK;
+        }
+        if (nameView == L"Optimization") {
+            *index = D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION;
+            *mapping = awge::GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            return S_OK;
+        }
+        if (nameView == L"BorderMode") {
+            *index = D2D1_GAUSSIANBLUR_PROP_BORDER_MODE;
+            *mapping = awge::GRAPHICS_EFFECT_PROPERTY_MAPPING_DIRECT;
+            return S_OK;
+        }
+
+        return E_INVALIDARG;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetPropertyCount(UINT* count) noexcept override {
+        if (!count) {
+            return E_INVALIDARG;
+        }
+        *count = 3;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetProperty(
+        UINT index,
+        winrt::impl::abi_t<wf::IPropertyValue>** value) noexcept override try {
+        if (!value) {
+            return E_INVALIDARG;
+        }
+
+        switch (index) {
+            case D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION:
+                *value = wf::PropertyValue::CreateSingle(BlurAmount)
+                             .as<winrt::impl::abi_t<wf::IPropertyValue>>()
+                             .detach();
+                break;
+            case D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION:
+                *value =
+                    wf::PropertyValue::CreateUInt32(
+                        static_cast<UINT32>(Optimization))
+                        .as<winrt::impl::abi_t<wf::IPropertyValue>>()
+                        .detach();
+                break;
+            case D2D1_GAUSSIANBLUR_PROP_BORDER_MODE:
+                *value = wf::PropertyValue::CreateUInt32(
+                             static_cast<UINT32>(BorderMode))
+                             .as<winrt::impl::abi_t<wf::IPropertyValue>>()
+                             .detach();
+                break;
+            default:
+                return E_BOUNDS;
+        }
+
+        return S_OK;
+    } catch (...) {
+        return winrt::to_hresult();
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSource(UINT index,
+                                        awge::IGraphicsEffectSource** source)
+        noexcept override {
+        if (!source) {
+            return E_INVALIDARG;
+        }
+        if (index != 0) {
+            return E_BOUNDS;
+        }
+        winrt::copy_to_abi(Source, *reinterpret_cast<void**>(source));
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetSourceCount(UINT* count) noexcept override {
+        if (!count) {
+            return E_INVALIDARG;
+        }
+        *count = 1;
+        return S_OK;
+    }
+
+    winrt::hstring Name() {
+        return name;
+    }
+
+    void Name(winrt::hstring value) {
+        name = value;
+    }
+
+    wge::IGraphicsEffectSource Source{nullptr};
+    float BlurAmount = 3.0f;
+    MY_D2D1_GAUSSIANBLUR_OPTIMIZATION Optimization =
+        MY_D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED;
+    D2D1_BORDER_MODE BorderMode = D2D1_BORDER_MODE_SOFT;
+
+private:
+    winrt::hstring name = L"GaussianBlurEffect";
+};
+
+
+class DockBlurBrush
+    : public wux::Media::XamlCompositionBrushBaseT<DockBlurBrush> {
+   public:
+    DockBlurBrush(wuc::Compositor compositor,
+                  float blurAmount,
+                  winrt::Windows::UI::Color tint)
+        : m_compositor(std::move(compositor)),
+          m_blurAmount(blurAmount),
+          m_tint(tint) {}
+
+    void OnConnected() {
+        if (!CompositionBrush()) {
+            CompositionBrush(CreateEffectBrush());
+        }
+    }
+
+    void OnDisconnected() {
+        if (auto brush = CompositionBrush()) {
+            brush.Close();
+            CompositionBrush(nullptr);
+        }
+    }
+
+   private:
+    wuc::CompositionBrush CreateEffectBrush() {
+        auto blurEffect = winrt::make_self<GaussianBlurEffect>();
+        blurEffect->Source = wuc::CompositionEffectSourceParameter(L"backdrop");
+        blurEffect->BlurAmount = m_blurAmount;
+        blurEffect->Name(L"Blur");
+
+        auto floodEffect = winrt::make_self<FloodEffect>();
+        floodEffect->Color = m_tint;
+        floodEffect->Name(L"Tint");
+
+        auto compositeEffect = winrt::make_self<CompositeEffect>();
+        compositeEffect->Mode = D2D1_COMPOSITE_MODE_SOURCE_OVER;
+        compositeEffect->Sources.push_back(*blurEffect);
+        compositeEffect->Sources.push_back(*floodEffect);
+
+        auto brush =
+            m_compositor.CreateEffectFactory(*compositeEffect).CreateBrush();
+        brush.SetSourceParameter(L"backdrop", m_compositor.CreateBackdropBrush());
+        return brush;
+    }
+
+    wuc::Compositor m_compositor{nullptr};
+    float m_blurAmount;
+    winrt::Windows::UI::Color m_tint;
+};
+
+////////////////////////////////////////////////////////////////////////////////
 // Floating dock (dock)
 //
 // The taskbar's own full-width background (BackgroundFill and BackgroundStroke
@@ -4946,7 +5397,8 @@ void RemoveDock(SectionsTaskbar& taskbar) {
 wux::Media::Brush g_dockBrush{nullptr};
 bool g_dockBrushMade = false;
 
-wux::Media::Brush DockBrush(SectionsTaskbar& taskbar) {
+wux::Media::Brush DockBrush(SectionsTaskbar& taskbar,
+                            wux::UIElement const& element) {
     std::wstring const& style = g_settings.dockBackground;
     if (style == L"clear") {
         return nullptr;
@@ -4965,18 +5417,34 @@ wux::Media::Brush DockBrush(SectionsTaskbar& taskbar) {
     auto color = g_settings.dockColor;
     double opacity = g_settings.dockOpacity;
     if (style == L"acrylic" || style == L"blur") {
-        wux::Media::AcrylicBrush brush;
-        brush.BackgroundSource(wux::Media::AcrylicBackgroundSource::HostBackdrop);
-        brush.TintColor(color);
-        brush.TintOpacity(style == L"blur" ? 0 : opacity);
-        if (style == L"blur") {
-            brush.TintLuminosityOpacity(0.0);
+        // A blur, with Dock color on top at Dock color opacity (none for
+        // Blur). Like Windows, only the color while Transparency effects are
+        // off.
+        auto tint = color;
+        tint.A = style == L"blur"
+                     ? 0
+                     : static_cast<uint8_t>(std::lround(color.A * opacity));
+
+        bool effects = true;
+        try {
+            effects = winrt::Windows::UI::ViewManagement::UISettings()
+                          .AdvancedEffectsEnabled();
+        } catch (...) {
         }
-        // Used when Transparency effects are off, as Windows does.
-        auto fallback = color;
-        fallback.A = 0xFF;
-        brush.FallbackColor(fallback);
-        g_dockBrush = brush;
+
+        if (!effects) {
+            auto fallback = color;
+            fallback.A = 0xFF;
+            g_dockBrush = wux::Media::SolidColorBrush(fallback);
+        } else {
+            auto compositor =
+                wux::Hosting::ElementCompositionPreview::GetElementVisual(
+                    element)
+                    .Compositor();
+            g_dockBrush = winrt::make<DockBlurBrush>(
+                compositor, static_cast<float>(g_settings.dockBlurAmount),
+                tint);
+        }
     } else if (style == L"translucent") {
         color.A = static_cast<uint8_t>(std::lround(color.A * opacity));
         g_dockBrush = wux::Media::SolidColorBrush(color);
@@ -5102,7 +5570,7 @@ void UpdateDock(SectionsTaskbar& taskbar) {
     auto canvasOrigin =
         canvas.TransformToVisual(root).TransformPoint({0, 0});
 
-    auto brush = DockBrush(taskbar);
+    auto brush = DockBrush(taskbar, canvas);
     auto strokeBrush = brush ? ElementBrush(taskbar.backgroundStroke.get())
                              : nullptr;
     double gap = g_settings.dockGap;
