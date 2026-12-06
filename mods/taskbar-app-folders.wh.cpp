@@ -2,7 +2,7 @@
 // @id              taskbar-app-folders
 // @name            Taskbar App Folders
 // @description     Group pinned taskbar apps into folders that open a menu of their apps when clicked (Windows 11)
-// @version         1.16
+// @version         1.17
 // @author          TerminateNow
 // @github          https://github.com/TerminateNow
 // @include         explorer.exe
@@ -126,8 +126,9 @@ open.
 ## Floating dock
 
 Turn on **Floating dock** to show the taskbar as floating rounded docks around
-its icons instead of a full-width bar: one around Start and your apps, and one
-around the system tray. With **Keep open apps apart from pinned apps**, the
+its icons instead of a full-width bar: one around Start and your apps, and,
+with **Dock for the system tray** (on by default), one around the system tray.
+With **Keep open apps apart from pinned apps**, the
 pinned apps and the open apps each get their own dock. The docks grow and
 shrink as apps open and close.
 
@@ -273,6 +274,11 @@ Any of those values can be used in the folder's app list. Lines like
     from pinned apps, one for the pinned apps and one for the open apps), and
     one around the system tray. The docks grow and shrink as apps open and
     close.
+- dockTray: true
+  $name: Dock for the system tray
+  $description: >-
+    Gives the system tray (the notification area and clock) its own floating
+    dock too. Needs Floating dock.
 - dockBackground: windows
   $name: Dock background
   $options:
@@ -397,6 +403,11 @@ constexpr UINT kMsgShowFolderMenu = WM_APP + 3;
 // Background apps closed from the folder menu are asked to quit, and ended if
 // they're still running this long after.
 constexpr UINT_PTR kTimerEndBackgroundApps = 1;
+
+// The row layout and the floating dock are fitted again this long after the
+// taskbar's last layout pass.
+constexpr UINT_PTR kTimerDockSettle = 2;
+constexpr UINT kDockSettleDelayMs = 400;
 constexpr UINT kEndBackgroundAppsDelayMs = 5000;
 
 // How far the pointer can move between pressing and releasing on a folder for
@@ -508,6 +519,7 @@ struct Settings {
     bool pinnedSeparator = false;
     // Floating dock.
     bool dock = false;
+    bool dockTray = true;
     std::wstring dockBackground;
     winrt::Windows::UI::Color dockColor{0xFF, 0x20, 0x20, 0x20};
     double dockOpacity = 0.6;
@@ -992,6 +1004,7 @@ Settings LoadSettings() {
     settings.pinnedSeparator = Wh_GetIntSetting(L"pinnedSeparator") != 0;
 
     settings.dock = Wh_GetIntSetting(L"dock") != 0;
+    settings.dockTray = Wh_GetIntSetting(L"dockTray") != 0;
     settings.dockBackground = Trim(GetStringSetting(L"dockBackground"));
     if (auto color = ParseColor(GetStringSetting(L"dockColor"))) {
         settings.dockColor = *color;
@@ -3838,6 +3851,9 @@ struct SectionsTaskbar {
     winrt::weak_ref<wux::FrameworkElement> backgroundStroke;
     winrt::weak_ref<wuxc::Panel> dockParent;
     winrt::weak_ref<wuxc::Canvas> dockCanvas;
+    winrt::weak_ref<wuxc::Panel> trayDockParent;
+    winrt::weak_ref<wuxc::Canvas> trayDockCanvas;
+    bool loggedNoTray = false;
 };
 
 std::vector<std::unique_ptr<SectionsTaskbar>> g_sectionsTaskbars;
@@ -4560,8 +4576,12 @@ wux::FrameworkElement FindTrayFrame(SectionsTaskbar& taskbar,
     auto trayFrame = taskbar.trayFrame.get();
     if (!trayFrame && !taskbar.trayLookedUp) {
         taskbar.trayLookedUp = true;
-        trayFrame =
-            FindDescendantByClassName(root, L"SystemTray.SystemTrayFrame");
+        // Not always in the same panel as the buttons: look in the whole
+        // taskbar.
+        auto xamlRoot = root.XamlRoot();
+        auto content = xamlRoot ? xamlRoot.Content() : nullptr;
+        trayFrame = FindDescendantByClassName(content ? content : root,
+                                              L"SystemTray.SystemTrayFrame");
         taskbar.trayFrame = trayFrame ? winrt::make_weak(trayFrame) : nullptr;
     }
     if (trayFrame && trayFrame.XamlRoot() != root.XamlRoot()) {
@@ -5371,6 +5391,8 @@ void HideTaskbarBackground(SectionsTaskbar& taskbar) {
     }
 }
 
+void RemoveTrayDock(SectionsTaskbar& taskbar);
+
 void RemoveDock(SectionsTaskbar& taskbar) {
     for (auto const& hidden : taskbar.hiddenBackgrounds) {
         if (auto element = hidden.element.get()) {
@@ -5391,6 +5413,8 @@ void RemoveDock(SectionsTaskbar& taskbar) {
     }
     taskbar.dockParent = nullptr;
     taskbar.dockCanvas = nullptr;
+
+    RemoveTrayDock(taskbar);
 }
 
 // The brush of the docks, from the settings, made once per settings load.
@@ -5480,13 +5504,169 @@ wuxc::Canvas EnsureDockCanvas(SectionsTaskbar& taskbar,
 
 bool g_updatingDock = false;
 
+// Fits one rounded border per span (left and right, in the canvas's
+// coordinates) in the canvas, from top, height tall.
+void FitDockBorders(wuxc::Canvas const& canvas,
+                    std::vector<std::pair<double, double>> const& spans,
+                    double top,
+                    double height,
+                    wux::Media::Brush const& brush,
+                    wux::Media::Brush const& strokeBrush) {
+    double radius = std::min(g_settings.dockCornerRadius, height / 2);
+
+    auto children = canvas.Children();
+    while (children.Size() > spans.size()) {
+        children.RemoveAtEnd();
+    }
+    while (children.Size() < spans.size()) {
+        wuxc::Border border;
+        border.IsHitTestVisible(false);
+        children.Append(border);
+    }
+
+    for (size_t i = 0; i < spans.size(); i++) {
+        auto border =
+            children.GetAt(static_cast<uint32_t>(i)).as<wuxc::Border>();
+        double left = std::round(spans[i].first);
+        double width = std::max(0.0, std::round(spans[i].second) - left);
+
+        if (wuxc::Canvas::GetLeft(border) != left) {
+            wuxc::Canvas::SetLeft(border, left);
+        }
+        if (wuxc::Canvas::GetTop(border) != top) {
+            wuxc::Canvas::SetTop(border, top);
+        }
+        if (border.Width() != width) {
+            border.Width(width);
+        }
+        if (border.Height() != height) {
+            border.Height(height);
+        }
+        if (border.CornerRadius().TopLeft != radius) {
+            border.CornerRadius(
+                wux::CornerRadius{radius, radius, radius, radius});
+        }
+        if (border.Background() != brush) {
+            border.Background(brush);
+        }
+        // The taskbar's top line, as an outline.
+        if (border.BorderBrush() != strokeBrush) {
+            border.BorderBrush(strokeBrush);
+            border.BorderThickness(strokeBrush ? wux::Thickness{1, 1, 1, 1}
+                                               : wux::Thickness{});
+        }
+    }
+}
+
+// The tray's content, left and right in root's coordinates. The tray frame
+// can stretch over much of the taskbar, so then its parts are measured
+// instead.
+std::optional<std::pair<double, double>> TraySpan(
+    wux::FrameworkElement const& trayFrame,
+    wux::FrameworkElement const& root) {
+    double rootWidth = root.ActualWidth();
+    auto boundsOf = [&](wux::FrameworkElement const& element)
+        -> std::optional<std::pair<double, double>> {
+        if (!element || element.Visibility() != wux::Visibility::Visible ||
+            element.ActualWidth() <= 0 || element.ActualHeight() <= 0) {
+            return std::nullopt;
+        }
+        auto bounds = element.TransformToVisual(root).TransformBounds(
+            {0, 0, static_cast<float>(element.ActualWidth()),
+             static_cast<float>(element.ActualHeight())});
+        return std::pair<double, double>(bounds.X, bounds.X + bounds.Width);
+    };
+
+    auto frame = boundsOf(trayFrame);
+    if (!frame) {
+        return std::nullopt;
+    }
+    if (frame->second - frame->first <= rootWidth / 2) {
+        return frame;
+    }
+
+    std::optional<std::pair<double, double>> content;
+    std::vector<std::pair<wux::DependencyObject, int>> queue{{trayFrame, 0}};
+    for (size_t i = 0; i < queue.size(); i++) {
+        auto [element, depth] = queue[i];
+        if (i > 0) {
+            auto bounds = boundsOf(element.try_as<wux::FrameworkElement>());
+            if (bounds && bounds->second - bounds->first <= rootWidth / 2) {
+                content = content
+                              ? std::pair<double, double>(
+                                    std::min(content->first, bounds->first),
+                                    std::max(content->second, bounds->second))
+                              : *bounds;
+                continue;
+            }
+        }
+        if (depth >= 3) {
+            continue;
+        }
+        int count = wux::Media::VisualTreeHelper::GetChildrenCount(element);
+        for (int j = 0; j < count; j++) {
+            queue.emplace_back(
+                wux::Media::VisualTreeHelper::GetChild(element, j), depth + 1);
+        }
+    }
+    return content;
+}
+
+// The tray's dock goes in a canvas first in the tray's own panel, so that
+// it's behind the tray wherever that is in the taskbar.
+wuxc::Canvas EnsureTrayDockCanvas(SectionsTaskbar& taskbar,
+                                  wux::FrameworkElement const& trayFrame) {
+    auto canvas = taskbar.trayDockCanvas.get();
+    if (canvas && wux::Media::VisualTreeHelper::GetParent(canvas)) {
+        return canvas;
+    }
+
+    wuxc::Panel parent{nullptr};
+    auto current = wux::Media::VisualTreeHelper::GetParent(trayFrame);
+    for (int depth = 0; current && depth < 8; depth++) {
+        if ((parent = current.try_as<wuxc::Panel>())) {
+            break;
+        }
+        current = wux::Media::VisualTreeHelper::GetParent(current);
+    }
+    if (!parent) {
+        return nullptr;
+    }
+
+    canvas = wuxc::Canvas();
+    canvas.IsHitTestVisible(false);
+    canvas.HorizontalAlignment(wux::HorizontalAlignment::Left);
+    canvas.VerticalAlignment(wux::VerticalAlignment::Top);
+    parent.Children().InsertAt(0, canvas);
+
+    taskbar.trayDockParent = winrt::make_weak(parent);
+    taskbar.trayDockCanvas = winrt::make_weak(canvas);
+    return canvas;
+}
+
+void RemoveTrayDock(SectionsTaskbar& taskbar) {
+    auto parent = taskbar.trayDockParent.get();
+    auto canvas = taskbar.trayDockCanvas.get();
+    if (parent && canvas) {
+        Guarded([&] {
+            uint32_t index;
+            if (parent.Children().IndexOf(canvas, index)) {
+                parent.Children().RemoveAt(index);
+            }
+        });
+    }
+    taskbar.trayDockParent = nullptr;
+    taskbar.trayDockCanvas = nullptr;
+}
+
 void UpdateDock(SectionsTaskbar& taskbar) {
     if (g_unloading || g_updatingDock) {
         return;
     }
 
     if (!g_settings.dock) {
-        if (taskbar.dockCanvas.get() || !taskbar.hiddenBackgrounds.empty()) {
+        if (taskbar.dockCanvas.get() || taskbar.trayDockCanvas.get() ||
+            !taskbar.hiddenBackgrounds.empty()) {
             RemoveDock(taskbar);
         }
         return;
@@ -5515,41 +5695,51 @@ void UpdateDock(SectionsTaskbar& taskbar) {
     FindTaskbarBackground(taskbar, root);
     HideTaskbarBackground(taskbar);
 
-    // What's drawn in the row, in the parent's coordinates: the repeater's
-    // buttons (not the ones kept for reuse, which are laid out off it),
-    // folders the mod draws, and the system tray.
+    // The row's buttons where they're laid out, in root's coordinates, plus
+    // the mod's own shifts. Not where they're drawn at the moment: the
+    // taskbar animates buttons to new places, and no layout pass follows the
+    // end of that, so the docks would keep a moment of it. Buttons kept for
+    // reuse are laid out off the row.
     std::vector<std::pair<double, double>> spans;
-    auto addSpan = [&](wux::FrameworkElement const& element) {
-        if (!element || element.Visibility() != wux::Visibility::Visible) {
-            return;
+    auto addSpan = [&](double x, double width) {
+        if (width > 0 && x + width > 0 && x < rootWidth) {
+            spans.emplace_back(x, x + width);
         }
-        double width = element.ActualWidth();
-        double height = element.ActualHeight();
-        if (width <= 0 || height <= 0) {
-            return;
-        }
-        auto bounds = element.TransformToVisual(root).TransformBounds(
-            {0, 0, static_cast<float>(width), static_cast<float>(height)});
-        if (bounds.X + bounds.Width <= 0 || bounds.X >= rootWidth) {
-            return;
-        }
-        spans.emplace_back(bounds.X, bounds.X + bounds.Width);
     };
 
+    double repeaterX = repeater.ActualOffset().x;
     int count = wux::Media::VisualTreeHelper::GetChildrenCount(repeater);
     for (int i = 0; i < count; i++) {
-        addSpan(wux::Media::VisualTreeHelper::GetChild(repeater, i)
-                    .try_as<wux::FrameworkElement>());
+        auto child = wux::Media::VisualTreeHelper::GetChild(repeater, i)
+                         .try_as<wux::FrameworkElement>();
+        if (!child || child.Visibility() != wux::Visibility::Visible ||
+            child.ActualHeight() <= 0) {
+            continue;
+        }
+        double x = repeaterX + child.ActualOffset().x;
+        ButtonState* button = FindButton(CanonicalPtr(child));
+        if (button && button->transformOverridden && button->translate) {
+            x += button->translate.X();
+        }
+        addSpan(x, child.ActualWidth());
     }
-    for (auto const& drawn : taskbar.drawnFolders) {
-        addSpan(drawn.element.get());
+
+    if (auto overlay = taskbar.overlay.get()) {
+        double overlayX = overlay.ActualOffset().x;
+        for (auto const& drawn : taskbar.drawnFolders) {
+            if (auto element = drawn.element.get()) {
+                addSpan(overlayX + wuxc::Canvas::GetLeft(element),
+                        element.Width());
+            }
+        }
     }
-    addSpan(FindTrayFrame(taskbar, root));
 
     std::sort(spans.begin(), spans.end());
 
-    // Icons closer than this share a dock.
+    // Icons closer than this share a dock. Each dock reaches past its icons
+    // by the padding, and stays inside the taskbar.
     double padding = kDockPadding;
+    double gap = g_settings.dockGap;
     std::vector<std::pair<double, double>> docks;
     for (auto const& span : spans) {
         if (!docks.empty() &&
@@ -5559,70 +5749,73 @@ void UpdateDock(SectionsTaskbar& taskbar) {
             docks.push_back(span);
         }
     }
+    for (auto& dock : docks) {
+        dock.first = std::max(gap, dock.first - padding);
+        dock.second = std::min(rootWidth - gap, dock.second + padding);
+    }
 
     auto canvas = EnsureDockCanvas(taskbar, root);
     if (!canvas) {
         return;
     }
 
-    // Positions are in the parent's coordinates; the canvas may not start at
-    // its top left.
-    auto canvasOrigin =
-        canvas.TransformToVisual(root).TransformPoint({0, 0});
-
     auto brush = DockBrush(taskbar, canvas);
-    auto strokeBrush = brush ? ElementBrush(taskbar.backgroundStroke.get())
-                             : nullptr;
-    double gap = g_settings.dockGap;
+    auto strokeBrush =
+        brush ? ElementBrush(taskbar.backgroundStroke.get()) : nullptr;
     double top = gap;
     double height = std::max(0.0, rootHeight - 2 * gap);
-    double radius = std::min(g_settings.dockCornerRadius, height / 2);
 
-    auto children = canvas.Children();
-    while (children.Size() > docks.size()) {
-        children.RemoveAtEnd();
+    // The canvas may not start at root's top left.
+    auto canvasOffset = canvas.ActualOffset();
+    for (auto& dock : docks) {
+        dock.first -= canvasOffset.x;
+        dock.second -= canvasOffset.x;
     }
-    while (children.Size() < docks.size()) {
-        wuxc::Border border;
-        border.IsHitTestVisible(false);
-        children.Append(border);
+    FitDockBorders(canvas, docks, top - canvasOffset.y, height, brush,
+                   strokeBrush);
+
+    // The system tray's own dock.
+    auto trayFrame =
+        g_settings.dockTray ? FindTrayFrame(taskbar, root) : nullptr;
+    auto traySpan = trayFrame ? TraySpan(trayFrame, root) : std::nullopt;
+    auto trayCanvas =
+        traySpan ? EnsureTrayDockCanvas(taskbar, trayFrame) : nullptr;
+    if (!trayCanvas) {
+        if (g_settings.dockTray && !taskbar.loggedNoTray) {
+            taskbar.loggedNoTray = true;
+            Wh_Log(L"System tray not found, it gets no dock");
+        }
+        RemoveTrayDock(taskbar);
+        return;
     }
 
-    for (size_t i = 0; i < docks.size(); i++) {
-        auto border = children.GetAt(static_cast<uint32_t>(i)).as<wuxc::Border>();
-        double left = std::max(gap, std::round(docks[i].first - padding));
-        double right =
-            std::min(rootWidth - gap, std::round(docks[i].second + padding));
-        double width = std::max(0.0, right - left);
-        double canvasLeft = left - canvasOrigin.X;
-        double canvasTop = top - canvasOrigin.Y;
+    // From root's coordinates to the tray canvas's.
+    auto toCanvas = root.TransformToVisual(trayCanvas);
+    auto trayLeft = toCanvas.TransformPoint(
+        {static_cast<float>(std::max(gap, traySpan->first - padding)),
+         static_cast<float>(top)});
+    auto trayRight = toCanvas.TransformPoint(
+        {static_cast<float>(
+             std::min(rootWidth - gap, traySpan->second + padding)),
+         static_cast<float>(top)});
+    FitDockBorders(trayCanvas, {{trayLeft.X, trayRight.X}}, trayLeft.Y,
+                   height, brush, strokeBrush);
+}
 
-        if (wuxc::Canvas::GetLeft(border) != canvasLeft) {
-            wuxc::Canvas::SetLeft(border, canvasLeft);
-        }
-        if (wuxc::Canvas::GetTop(border) != canvasTop) {
-            wuxc::Canvas::SetTop(border, canvasTop);
-        }
-        if (border.Width() != width) {
-            border.Width(width);
-        }
-        if (border.Height() != height) {
-            border.Height(height);
-        }
-        auto cornerRadius = border.CornerRadius();
-        if (cornerRadius.TopLeft != radius) {
-            border.CornerRadius(
-                wux::CornerRadius{radius, radius, radius, radius});
-        }
-        if (border.Background() != brush) {
-            border.Background(brush);
-        }
-        // The taskbar's top line, as an outline.
-        if (border.BorderBrush() != strokeBrush) {
-            border.BorderBrush(strokeBrush);
-            border.BorderThickness(strokeBrush ? wux::Thickness{1, 1, 1, 1}
-                                               : wux::Thickness{});
-        }
+// Runs a little after the taskbar's layout settles, to catch what changed
+// without a layout pass after it (e.g. the end of an animation).
+void ScheduleDockSettle() {
+    if ((g_settings.dock || g_settings.separateRunning) && g_hwnd &&
+        !g_unloading) {
+        SetTimer(g_hwnd, kTimerDockSettle, kDockSettleDelayMs, nullptr);
+    }
+}
+
+void OnDockSettle() {
+    KillTimer(g_hwnd, kTimerDockSettle);
+    for (auto& taskbar : g_sectionsTaskbars) {
+        Guarded([&] { ArrangeSections(*taskbar); });
+        Guarded([&] { UpdateDock(*taskbar); });
     }
 }
 
@@ -5693,6 +5886,7 @@ void ArrangeAllSections() {
                                             FindSectionsTaskbar(repeaterKey)) {
                                         ArrangeSections(*taskbar);
                                         UpdateDock(*taskbar);
+                                        ScheduleDockSettle();
                                     }
                                 });
                             });
@@ -6280,6 +6474,10 @@ LRESULT CALLBACK MessageWindowProc(HWND hWnd,
                 Guarded([] { EndRemainingBackgroundApps(); });
                 return 0;
             }
+            if (wParam == kTimerDockSettle) {
+                Guarded([] { OnDockSettle(); });
+                return 0;
+            }
             break;
     }
 
@@ -6331,6 +6529,7 @@ void UninitializeForCurrentThread() {
     // Apps already asked to quit aren't ended once the mod is gone.
     if (g_hwnd) {
         KillTimer(g_hwnd, kTimerEndBackgroundApps);
+        KillTimer(g_hwnd, kTimerDockSettle);
     }
     ReleaseEndingProcesses();
 
