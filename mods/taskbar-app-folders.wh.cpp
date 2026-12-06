@@ -2,7 +2,7 @@
 // @id              taskbar-app-folders
 // @name            Taskbar App Folders
 // @description     Group pinned taskbar apps into folders that open a menu of their apps when clicked (Windows 11)
-// @version         1.19
+// @version         1.20
 // @author          TerminateNow
 // @github          https://github.com/TerminateNow
 // @include         explorer.exe
@@ -74,9 +74,11 @@ listed in more than one folder, the first folder wins.
   can't restore them. Change its app list in the settings to bring them back.
 * An open app gets its own taskbar icon and also stays in the folder menu,
   marked "Open", or with its window count when it has more than one, for
-  example "Open | 2". Clicking it in the menu switches to it, and its Close
-  button (Close all, with more than one window) closes its windows. Apps
-  still get to ask about unsaved work. An app that's only
+  example "Open | 2". Clicking it in the menu switches to the window of it
+  you used last; double-clicking it opens a new window instead (so a single
+  click waits for the double-click time first). In the classic menu, a click
+  switches to it. Its Close button (Close all, with more than one window)
+  closes its windows. Apps still get to ask about unsaved work. An app that's only
   running in the background or the notification area (system tray) is also
   marked "Open", and clicking it brings up its window.
 * Close also works for an app that's only running in the background, such as
@@ -90,6 +92,23 @@ listed in more than one folder, the first folder wins.
 * Some apps, such as Steam and Chrome, can show their windows under a separate
   taskbar icon from their pinned one. The folder menu still lists them once,
   under the pinned app.
+
+## Other monitors
+
+Depending on Windows' taskbar settings, the taskbar on another monitor may
+only have buttons for the windows on that monitor, so a folder there could
+only show those. **Folders on other monitors** chooses what those taskbars
+show:
+
+* **Every folder, with all its apps** (default): every folder is there, and
+  its menu lists all its apps. A folder with none of its apps' buttons on that
+  taskbar is drawn at the start of it, and can't be dragged.
+* **No folders**: apps on other monitors' taskbars show as Windows shows them.
+
+The mod tells the main taskbar from the others by its size. If several
+monitors are the same size, it finds out the first time the pointer moves over
+each taskbar's icons, and until then shows folders on every taskbar as on the
+main one.
 
 ## Keeping open apps apart from pinned apps
 
@@ -260,6 +279,14 @@ Any of those values can be used in the folder's app list. Lines like
   $options:
   - modern: Modern (Windows 11 style)
   - classic: Classic context menu
+- otherMonitorFolders: all
+  $name: Folders on other monitors
+  $description: >-
+    What other monitors' taskbars show. Windows may only show buttons there
+    for the windows on that monitor.
+  $options:
+  - all: Every folder, with all its apps
+  - hide: No folders
 - groupOpenApps: true
   $name: Group open apps in the folder menu
   $description: >-
@@ -433,6 +460,10 @@ constexpr UINT_PTR kTimerEndBackgroundApps = 1;
 // taskbar's last layout pass.
 constexpr UINT_PTR kTimerDockSettle = 2;
 constexpr UINT kDockSettleDelayMs = 400;
+
+// A click on an open app in the folder menu waits this timer (the double-click
+// time) for a second click, which opens a new window instead.
+constexpr UINT_PTR kTimerMenuClick = 3;
 constexpr UINT kEndBackgroundAppsDelayMs = 5000;
 
 // How far the pointer can move between pressing and releasing on a folder for
@@ -451,6 +482,10 @@ constexpr double kSeparatorOpacity = 0.55;
 // Floating dock: space around the icons inside a dock, and the smallest
 // space between two docks (icons closer than that share one), in DIPs.
 constexpr double kDockPadding = 4;
+
+// The width of a taskbar button, for a folder drawn on a taskbar with no
+// button to measure, in DIPs.
+constexpr double kDefaultButtonWidth = 44;
 constexpr double kDockMinGap = 8;
 
 constexpr UINT kCmdLaunchBase = 1000;
@@ -534,6 +569,8 @@ struct Settings {
     bool classicMenu = false;
     // Open apps first in the folder menu, with a separator after them.
     bool groupOpenApps = true;
+    // Folders on other monitors' taskbars: "all" or "hide".
+    std::wstring otherMonitorFolders = L"all";
     // Apps listed under Apps with PWAs, normalized like FolderConfig::matchKeys.
     std::vector<std::wstring> pwaMatchKeys;
     // PWA mode behavior: true for "Show as open, Close ends all".
@@ -817,6 +854,19 @@ uint64_t g_lastRunningRank = 0;
 // How far the pointer has to move for a press on an open app to become a drag.
 constexpr double kDragThreshold = 6;
 
+// Which taskbar (by its XamlRoot) is on the main monitor. Taskbars on other
+// monitors may only have buttons for the windows on them. A taskbar's
+// XamlRoot is told apart by its size against the main taskbar's window, or,
+// when several have that size, by the window under the pointer when it moves
+// over its buttons (g_learnedRootIsPrimary).
+std::unordered_map<void*, bool> g_rootIsPrimary;
+std::unordered_map<void*, bool> g_learnedRootIsPrimary;
+bool g_learnRoots = false;
+
+// Folders drawn on another monitor's taskbar that has no button of theirs,
+// by XamlRoot (otherMonitorFolders "all").
+std::unordered_map<void*, std::vector<int>> g_standaloneFolders;
+
 // Apps seen with a closed taskbar button, which means they're pinned. A folder
 // whose apps are all open is only drawn in front of a pinned app.
 std::vector<std::wstring> g_closedPinnedAppIds;
@@ -1017,6 +1067,10 @@ Settings LoadSettings() {
     settings.defaultIcon = Trim(GetStringSetting(L"defaultIcon"));
     settings.classicMenu = GetStringSetting(L"menuStyle") == L"classic";
     settings.groupOpenApps = Wh_GetIntSetting(L"groupOpenApps") != 0;
+    settings.otherMonitorFolders = GetStringSetting(L"otherMonitorFolders");
+    if (settings.otherMonitorFolders != L"hide") {
+        settings.otherMonitorFolders = L"all";
+    }
 
     for (int i = 0; i < kMaxAppsPerFolder; i++) {
         std::wstring app = Trim(GetStringSetting(L"pwaApps[%d]", i));
@@ -1795,6 +1849,118 @@ void ScheduleUpdate() {
     PostMessageW(g_hwnd, kMsgUpdate, 0, 0);
 }
 
+HWND GetTaskbarUiWnd();
+
+void DeterminePrimaryRoots() {
+    g_rootIsPrimary.clear();
+    g_learnRoots = false;
+
+    std::vector<std::pair<void*, wux::XamlRoot>> roots;
+    for (auto& button : g_buttons) {
+        auto element = button->element.get();
+        auto xamlRoot = element ? element.XamlRoot() : nullptr;
+        if (!xamlRoot) {
+            continue;
+        }
+        void* key = CanonicalPtr(xamlRoot);
+        if (std::none_of(roots.begin(), roots.end(),
+                         [key](auto const& r) { return r.first == key; })) {
+            roots.emplace_back(key, xamlRoot);
+        }
+    }
+    if (roots.size() <= 1) {
+        for (auto& [key, xamlRoot] : roots) {
+            g_rootIsPrimary[key] = true;
+        }
+        return;
+    }
+
+    auto markPrimary = [&](void* primary) {
+        for (auto& [key, xamlRoot] : roots) {
+            g_rootIsPrimary[key] = key == primary;
+        }
+    };
+
+    for (auto& [key, xamlRoot] : roots) {
+        auto it = g_learnedRootIsPrimary.find(key);
+        if (it != g_learnedRootIsPrimary.end() && it->second) {
+            markPrimary(key);
+            return;
+        }
+    }
+
+    // The ones the size of the main taskbar's window, and not known to be on
+    // another monitor.
+    std::vector<void*> candidates;
+    RECT rect;
+    HWND island = GetTaskbarUiWnd();
+    if (island && GetClientRect(island, &rect)) {
+        for (auto& [key, xamlRoot] : roots) {
+            auto learned = g_learnedRootIsPrimary.find(key);
+            if (learned != g_learnedRootIsPrimary.end()) {
+                continue;
+            }
+            auto size = xamlRoot.Size();
+            double scale = xamlRoot.RasterizationScale();
+            if (std::abs(size.Width * scale - rect.right) <= 2 &&
+                std::abs(size.Height * scale - rect.bottom) <= 2) {
+                candidates.push_back(key);
+            }
+        }
+    }
+
+    if (candidates.size() == 1) {
+        markPrimary(candidates[0]);
+        return;
+    }
+
+    // Not known yet: every taskbar is taken as the main one meanwhile.
+    for (auto& [key, xamlRoot] : roots) {
+        g_rootIsPrimary[key] = true;
+    }
+    g_learnRoots = true;
+}
+
+bool IsOtherMonitorRoot(void* rootKey) {
+    auto it = g_rootIsPrimary.find(rootKey);
+    return it != g_rootIsPrimary.end() && !it->second;
+}
+
+// Learns which monitor's taskbar a button is on from the window under the
+// pointer.
+void LearnButtonRoot(ButtonState* button) {
+    auto element = button ? button->element.get() : nullptr;
+    auto xamlRoot = element ? element.XamlRoot() : nullptr;
+    if (!xamlRoot) {
+        return;
+    }
+    void* key = CanonicalPtr(xamlRoot);
+    if (g_learnedRootIsPrimary.contains(key)) {
+        return;
+    }
+
+    POINT cursor;
+    if (!GetCursorPos(&cursor)) {
+        return;
+    }
+    HWND hWnd = GetAncestor(WindowFromPoint(cursor), GA_ROOT);
+    WCHAR className[64];
+    if (!hWnd || !GetClassNameW(hWnd, className, ARRAYSIZE(className))) {
+        return;
+    }
+    if (_wcsicmp(className, L"Shell_TrayWnd") == 0) {
+        g_learnedRootIsPrimary[key] = true;
+    } else if (_wcsicmp(className, L"Shell_SecondaryTrayWnd") == 0) {
+        g_learnedRootIsPrimary[key] = false;
+    } else {
+        return;
+    }
+    Wh_Log(L"Taskbar %p is on %s", key,
+           g_learnedRootIsPrimary[key] ? L"the main monitor"
+                                       : L"another monitor");
+    ScheduleUpdate();
+}
+
 ButtonState* FindButton(void* key) {
     for (auto& button : g_buttons) {
         if (button->key == key) {
@@ -2295,11 +2461,12 @@ std::wstring MemberDisplayName(ButtonState* member) {
     return name;
 }
 
-std::vector<MenuEntry> CollectMenuEntries(ButtonState* host) {
+// The folder's apps, from its members' buttons on every taskbar: a monitor's
+// taskbar may only have buttons for the windows on it.
+std::vector<MenuEntry> CollectMenuEntries(int folder) {
     std::vector<ButtonState*> members;
     for (auto& button : g_buttons) {
-        if (button->folder != host->folder ||
-            button->rootKey != host->rootKey || button->appId.empty()) {
+        if (button->folder != folder || button->appId.empty()) {
             continue;
         }
 
@@ -2641,7 +2808,35 @@ std::wstring CloseLabel(const MenuEntry& entry) {
                                                               : L"Close";
 }
 
+// Switches to the app's most recently used window: the first of its windows
+// in the z-order, which is the order they were last used in.
+bool FocusRecentWindow(const MenuEntry& entry) {
+    HWND recent = nullptr;
+    for (HWND hWnd = GetTopWindow(nullptr); hWnd && !recent;
+         hWnd = GetWindow(hWnd, GW_HWNDNEXT)) {
+        if (std::find(entry.windows.begin(), entry.windows.end(), hWnd) !=
+            entry.windows.end()) {
+            recent = hWnd;
+        }
+    }
+    if (!recent || !IsWindow(recent)) {
+        return false;
+    }
+
+    if (IsIconic(recent)) {
+        ShowWindowAsync(recent, SW_RESTORE);
+    }
+    if (!SetForegroundWindow(recent)) {
+        SwitchToThisWindow(recent, TRUE);
+    }
+    return true;
+}
+
 void OpenMenuEntry(const MenuEntry& entry) {
+    if (entry.running && FocusRecentWindow(entry)) {
+        return;
+    }
+
     // An app that's open in the notification area only has no button to
     // switch with. Launching it again brings up its window instead.
     if (entry.buttonKey) {
@@ -2806,6 +3001,53 @@ wuxc::Border MenuSeparator() {
     return separator;
 }
 
+// A click on an open app waiting to see if a second one follows.
+struct PendingMenuClick {
+    bool active = false;
+    MenuEntry entry;
+    ULONGLONG time = 0;
+};
+PendingMenuClick g_pendingMenuClick;
+
+// A click on a closed app opens it. On an open app, it switches to its most
+// recently used window, unless a second click follows within the double-click
+// time, which opens a new window instead.
+void OnMenuEntryClicked(const MenuEntry& entry) {
+    if (!entry.running || !g_hwnd) {
+        HideFolderMenu();
+        OpenMenuEntry(entry);
+        return;
+    }
+
+    ULONGLONG now = GetTickCount64();
+    if (g_pendingMenuClick.active &&
+        g_pendingMenuClick.entry.appId == entry.appId &&
+        now - g_pendingMenuClick.time <= GetDoubleClickTime()) {
+        KillTimer(g_hwnd, kTimerMenuClick);
+        g_pendingMenuClick = PendingMenuClick{};
+        HideFolderMenu();
+        Wh_Log(L"Opening a new window of %s", entry.appId.c_str());
+        LaunchApp(entry.appId);
+        return;
+    }
+
+    g_pendingMenuClick.active = true;
+    g_pendingMenuClick.entry = entry;
+    g_pendingMenuClick.time = now;
+    SetTimer(g_hwnd, kTimerMenuClick, GetDoubleClickTime(), nullptr);
+}
+
+void OnMenuClickTimer() {
+    KillTimer(g_hwnd, kTimerMenuClick);
+    PendingMenuClick pending = std::move(g_pendingMenuClick);
+    g_pendingMenuClick = PendingMenuClick{};
+    if (!pending.active) {
+        return;
+    }
+    HideFolderMenu();
+    OpenMenuEntry(pending.entry);
+}
+
 void ShowModernMenu(wux::FrameworkElement const& anchor,
                     int folder,
                     const std::vector<MenuEntry>& entries,
@@ -2884,10 +3126,7 @@ void ShowModernMenu(wux::FrameworkElement const& anchor,
             winrt::hstring((entry.running ? L"Switch to " : L"Open ") +
                            entry.name));
         openButton.Click([entry](auto const&, auto const&) {
-            Guarded([&] {
-                HideFolderMenu();
-                OpenMenuEntry(entry);
-            });
+            Guarded([&] { OnMenuEntryClicked(entry); });
         });
 
         wuxc::TextBlock removeGlyph;
@@ -3209,16 +3448,15 @@ void ShowClassicMenuNow() {
     }
 }
 
-// Shows the folder's menu. anchor is the element it opens from: by default
-// the host button, or the folder the mod draws when all its apps are open.
-void ShowFolderMenu(ButtonState* host,
-                    wux::FrameworkElement const& anchor = nullptr) {
-    auto element = anchor ? anchor : host->element.get();
-    if (!element || host->folder < 0) {
+// Shows the folder's menu, from anchor: the host button, or a folder the mod
+// draws.
+void ShowFolderMenu(int folder, wux::FrameworkElement const& anchor) {
+    if (!anchor || folder < 0) {
         return;
     }
+    auto element = anchor;
 
-    auto entries = CollectMenuEntries(host);
+    auto entries = CollectMenuEntries(folder);
     if (entries.empty()) {
         return;
     }
@@ -3230,20 +3468,20 @@ void ShowFolderMenu(ButtonState* host,
                               });
     }
 
-    auto removed = GetRemovedEntries(host->folder);
+    auto removed = GetRemovedEntries(folder);
 
     if (g_settings.classicMenu) {
-        QueueClassicMenu(host->folder, std::move(entries), std::move(removed));
+        QueueClassicMenu(folder, std::move(entries), std::move(removed));
         return;
     }
 
     try {
-        ShowModernMenu(element, host->folder, entries, removed);
+        ShowModernMenu(element, folder, entries, removed);
     } catch (...) {
         Wh_Log(L"Modern menu failed (%08X), using the classic menu",
                winrt::to_hresult());
         g_menuFlyout = nullptr;
-        QueueClassicMenu(host->folder, std::move(entries), std::move(removed));
+        QueueClassicMenu(folder, std::move(entries), std::move(removed));
     }
 }
 
@@ -3252,11 +3490,11 @@ void RestoreHostToolTip(ButtonState* button);
 // The content of a folder's tooltip: its name and all its apps, the open
 // ones first with a line after them. Built each time the tooltip opens, from
 // the same entries as the folder menu.
-wux::UIElement BuildFolderToolTipContent(ButtonState* host) {
+wux::UIElement BuildFolderToolTipContent(int folder) {
     std::vector<MenuEntry> entries;
     g_quietMenuLog = true;
     try {
-        entries = CollectMenuEntries(host);
+        entries = CollectMenuEntries(folder);
     } catch (...) {
         g_quietMenuLog = false;
         throw;
@@ -3271,7 +3509,7 @@ wux::UIElement BuildFolderToolTipContent(ButtonState* host) {
     panel.Spacing(4);
 
     wuxc::TextBlock title;
-    title.Text(winrt::hstring(FolderDisplayName(host->folder)));
+    title.Text(winrt::hstring(FolderDisplayName(folder)));
     title.FontWeight(winrt::Windows::UI::Text::FontWeight{600});
     panel.Children().Append(title);
 
@@ -3343,7 +3581,7 @@ void OnHostToolTipOpened(void* key, wf::IInspectable const& sender) {
         button->originalToolTipContent = content;
     }
 
-    auto folderContent = BuildFolderToolTipContent(button);
+    auto folderContent = BuildFolderToolTipContent(button->folder);
     button->folderToolTipContent = folderContent;
     toolTip.Content(folderContent);
 }
@@ -3490,7 +3728,7 @@ void OnPointerReleased(void* key, wux::Input::PointerRoutedEventArgs const& e) {
         return;
     }
 
-    ShowFolderMenu(button);
+    ShowFolderMenu(button->folder, element);
 }
 
 // Handlers on the button itself, added with handledEventsToo, so they see
@@ -3536,6 +3774,10 @@ void OnButtonPointerDown(void* key, wux::Input::PointerRoutedEventArgs const& e)
         button->pointerDown = true;
         button->pointerDownTime = GetTickCount64();
         button->frozenRunning = button->running;
+    }
+
+    if (g_learnRoots) {
+        LearnButtonRoot(button);
     }
 
     auto element = button->element.get();
@@ -4300,13 +4542,10 @@ wuxc::Grid CreateDrawnFolder(void* taskbarKey, int folder) {
     // Lists the folder's apps, like the tooltip of a folder on a closed app.
     wuxc::ToolTip toolTip;
     toolTip.Content(winrt::box_value(winrt::hstring(name)));
-    toolTip.Opened([taskbarKey, folder](wf::IInspectable const& sender,
-                                        auto const&) {
+    toolTip.Opened([folder](wf::IInspectable const& sender, auto const&) {
         Guarded([&] {
-            if (ButtonState* carrier = FindFolderCarrier(taskbarKey, folder)) {
-                sender.as<wuxc::ToolTip>().Content(
-                    BuildFolderToolTipContent(carrier));
-            }
+            sender.as<wuxc::ToolTip>().Content(
+                BuildFolderToolTipContent(folder));
         });
     });
     wuxc::ToolTipService::SetToolTip(button, toolTip);
@@ -4371,10 +4610,7 @@ wuxc::Grid CreateDrawnFolder(void* taskbarKey, int folder) {
                     return;
                 }
 
-                if (ButtonState* carrier =
-                        FindFolderCarrier(taskbarKey, folder)) {
-                    ShowFolderMenu(carrier, element);
-                }
+                ShowFolderMenu(folder, element);
             });
         });
     button.PointerCaptureLost([=](auto const&, auto const&) {
@@ -4396,18 +4632,23 @@ wuxc::Grid CreateDrawnFolder(void* taskbarKey, int folder) {
     return button;
 }
 
-// Draws the folder that the item carries, in the space left in front of it:
-// from left (in the repeater's coordinates), the size of the item's button.
-void PlaceDrawnFolder(SectionsTaskbar& taskbar,
-                      wux::FrameworkElement const& repeater,
-                      SectionItem const& item,
-                      double left) {
+// Draws a folder at left, top (in the repeater's coordinates), width by
+// height, with its icon iconWidth by iconHeight. why is for the log.
+void PlaceDrawnFolderAt(SectionsTaskbar& taskbar,
+                        wux::FrameworkElement const& repeater,
+                        int folder,
+                        double left,
+                        double top,
+                        double width,
+                        double height,
+                        double iconWidth,
+                        double iconHeight,
+                        std::wstring const& why) {
     auto overlay = EnsureOverlay(taskbar, repeater);
     if (!overlay) {
         return;
     }
 
-    int folder = item.button->folder;
     DrawnFolder* drawn = FindDrawnFolder(taskbar, folder);
     if (drawn && !drawn->element.get()) {
         std::erase_if(taskbar.drawnFolders,
@@ -4427,9 +4668,8 @@ void PlaceDrawnFolder(SectionsTaskbar& taskbar,
             winrt::make_weak(element.Children().GetAt(1).as<wuxc::Image>());
         taskbar.drawnFolders.push_back(std::move(newDrawn));
         drawn = &taskbar.drawnFolders.back();
-        Wh_Log(L"Drawing folder %s in front of %s",
-               FolderDisplayName(folder).c_str(),
-               item.button->appId.c_str());
+        Wh_Log(L"Drawing folder %s %s", FolderDisplayName(folder).c_str(),
+               why.c_str());
     }
     drawn->seen = true;
 
@@ -4440,12 +4680,9 @@ void PlaceDrawnFolder(SectionsTaskbar& taskbar,
     }
 
     auto origin = repeater.TransformToVisual(overlay).TransformPoint(
-        {static_cast<float>(left),
-         static_cast<float>(item.element.ActualOffset().y)});
+        {static_cast<float>(left), static_cast<float>(top)});
     double x = std::round(origin.X);
     double y = std::round(origin.Y);
-    double width = item.width;
-    double height = item.element.ActualHeight();
 
     if (wuxc::Canvas::GetLeft(element) != x) {
         wuxc::Canvas::SetLeft(element, x);
@@ -4459,16 +4696,6 @@ void PlaceDrawnFolder(SectionsTaskbar& taskbar,
     if (element.Height() != height) {
         element.Height(height);
     }
-
-    // The same icon size as the app's.
-    double iconWidth = 24;
-    double iconHeight = 24;
-    if (auto appIcon = item.button->icon.get()) {
-        if (appIcon.ActualWidth() > 0 && appIcon.ActualHeight() > 0) {
-            iconWidth = appIcon.ActualWidth();
-            iconHeight = appIcon.ActualHeight();
-        }
-    }
     if (image.Width() != iconWidth) {
         image.Width(iconWidth);
     }
@@ -4480,6 +4707,29 @@ void PlaceDrawnFolder(SectionsTaskbar& taskbar,
     if (icon && image.Source() != icon) {
         image.Source(icon);
     }
+}
+
+// The size of the button's icon, or the usual one.
+std::pair<double, double> ButtonIconSize(ButtonState* button) {
+    if (auto appIcon = button ? button->icon.get() : nullptr) {
+        if (appIcon.ActualWidth() > 0 && appIcon.ActualHeight() > 0) {
+            return {appIcon.ActualWidth(), appIcon.ActualHeight()};
+        }
+    }
+    return {24, 24};
+}
+
+// Draws the folder that the item carries, in the space left in front of it:
+// from left (in the repeater's coordinates), the size of the item's button.
+void PlaceDrawnFolder(SectionsTaskbar& taskbar,
+                      wux::FrameworkElement const& repeater,
+                      SectionItem const& item,
+                      double left) {
+    auto [iconWidth, iconHeight] = ButtonIconSize(item.button);
+    PlaceDrawnFolderAt(taskbar, repeater, item.button->folder, left,
+                       item.element.ActualOffset().y, item.width,
+                       item.element.ActualHeight(), iconWidth, iconHeight,
+                       L"in front of " + item.button->appId);
 }
 
 // Removes the drawn folders that weren't placed in this pass.
@@ -4757,7 +5007,44 @@ void ArrangeSections(SectionsTaskbar& taskbar) {
         }
     }
 
+    // Folders shown on this taskbar without a button of theirs here (another
+    // monitor's taskbar, otherMonitorFolders "all"), drawn at the start of
+    // the row in space in front of its first button, sized like the
+    // narrowest button.
+    std::vector<int> standalone;
+    if (auto xamlRoot = repeater.XamlRoot()) {
+        auto it = g_standaloneFolders.find(CanonicalPtr(xamlRoot));
+        if (it != g_standaloneFolders.end()) {
+            standalone = it->second;
+        }
+    }
+    const SectionItem* reference = nullptr;
+    for (auto& item : items) {
+        if (!reference || item.width < reference->width) {
+            reference = &item;
+        }
+    }
+    double slotWidth = reference ? reference->width : kDefaultButtonWidth;
+    double slotLeft = reference ? reference->base.Left : 0;
+    double slotExtent = reference ? reference->extent : kDefaultButtonWidth;
+    double slotTop = reference ? reference->element.ActualOffset().y : 0;
+    double slotHeight =
+        reference ? reference->element.ActualHeight() : repeater.ActualHeight();
+    auto [slotIconWidth, slotIconHeight] =
+        ButtonIconSize(reference ? reference->button : nullptr);
+    double standaloneWidth = standalone.size() * slotExtent;
+    double rowStart = count ? items[0].slotStart : repeater.ActualWidth();
+    if (count) {
+        extraLeft[0] += standaloneWidth;
+    }
+
     auto finish = [&] {
+        for (size_t k = 0; k < standalone.size(); k++) {
+            PlaceDrawnFolderAt(taskbar, repeater, standalone[k],
+                               rowStart + k * slotExtent + slotLeft, slotTop,
+                               slotWidth, slotHeight, slotIconWidth,
+                               slotIconHeight, L"on another monitor's taskbar");
+        }
         for (int i = 0; i < count; i++) {
             auto& item = items[i];
             if (translate[i]) {
@@ -4768,8 +5055,10 @@ void ArrangeSections(SectionsTaskbar& taskbar) {
             SetSectionMargin(item.button, item.element, item.base,
                              extraLeft[i], extraRight[i]);
             if (item.button->carriesFolder) {
-                PlaceDrawnFolder(taskbar, repeater, item,
-                                 item.slotStart + item.base.Left);
+                PlaceDrawnFolder(
+                    taskbar, repeater, item,
+                    item.slotStart + (i == 0 ? standaloneWidth : 0) +
+                        item.base.Left);
             }
         }
         PruneDrawnFolders(taskbar);
@@ -4819,7 +5108,7 @@ void ArrangeSections(SectionsTaskbar& taskbar) {
     // pinned section are laid out by the taskbar (naturalStart).
     double groupStart = 0;
     double naturalStart = 0;
-    if (pinnedEnd < 0) {
+    if (pinnedEnd < 0 && (standalone.empty() || running.empty())) {
         // Only open apps: the first one moves the group to the middle.
         if (running.empty()) {
             HideSeparator(taskbar);
@@ -4831,13 +5120,29 @@ void ArrangeSections(SectionsTaskbar& taskbar) {
         groupStart = items[0].slotStart + extraLeft[0];
         naturalStart = groupStart;
         HideSeparator(taskbar);
+    } else if (pinnedEnd < 0) {
+        // Only open apps and folders drawn at the start: those are the pinned
+        // section, and the gap goes in front of the first open app.
+        double pinnedRight = items[0].slotStart + standaloneWidth;
+        double minGap = g_settings.pinnedSeparator
+                            ? kSeparatorPadding * 2 + kSeparatorWidth
+                            : kMinSectionGap;
+        double gap = std::max(std::round(runningStart - pinnedRight), minGap);
+        extraLeft[0] = standaloneWidth + gap;
+        groupStart = pinnedRight + gap;
+        naturalStart = groupStart;
+        if (g_settings.pinnedSeparator) {
+            PlaceSeparator(taskbar, repeater, items[0],
+                           pinnedRight + kSeparatorPadding);
+        } else {
+            HideSeparator(taskbar);
+        }
     } else {
         auto& end = items[pinnedEnd];
         // The end of its space without the mod's right margin: a closed app's
-        // button, or a carrier's folder space.
-        double pinnedRight = end.slotStart +
-                             (end.button->carriesFolder ? extraLeft[pinnedEnd]
-                                                        : 0) +
+        // button, or a carrier's folder space (and folders drawn at the start
+        // when it's the first button).
+        double pinnedRight = end.slotStart + extraLeft[pinnedEnd] +
                              (end.button->running ? 0 : end.extent);
 
         if (!taskbar.loggedCentered && originX > rootWidth / 5) {
@@ -6331,7 +6636,8 @@ void TearDownSections() {
 }
 
 void ArrangeAllSections() {
-    bool needed = g_settings.separateRunning || g_settings.dock;
+    bool needed = g_settings.separateRunning || g_settings.dock ||
+                  !g_standaloneFolders.empty();
     for (auto& button : g_buttons) {
         if (button->carriesFolder) {
             needed = true;
@@ -6548,6 +6854,9 @@ int WINAPI TaskListButton_OnPointerPressed_Hook(void* pThis, void* pArgs) {
 }
 
 int WINAPI TaskListButton_OnPointerMoved_Hook(void* pThis, void* pArgs) {
+    if (g_learnRoots) {
+        Guarded([&] { LearnButtonRoot(ButtonFromTaskListButton(pThis)); });
+    }
     if (g_runningDrag.armed) {
         bool taken = false;
         Guarded([&] { taken = OnTaskListButtonMoved(pArgs); });
@@ -6764,12 +7073,14 @@ void RefreshButton(ButtonState* button) {
 
     int previousFolder = button->folder;
     button->recycled = IsRecycled(button, element);
+    bool noFolders = g_settings.otherMonitorFolders == L"hide" &&
+                     IsOtherMonitorRoot(button->rootKey);
     if (!button->running && !button->recycled && !button->appId.empty() &&
         std::find(g_closedPinnedAppIds.begin(), g_closedPinnedAppIds.end(),
                   button->appIdLower) == g_closedPinnedAppIds.end()) {
         g_closedPinnedAppIds.push_back(button->appIdLower);
     }
-    if (button->recycled) {
+    if (button->recycled || noFolders) {
         button->folder = -1;
         button->order = 0;
     } else {
@@ -6834,6 +7145,8 @@ void UpdateAll() {
         return;
     }
 
+    Guarded([] { DeterminePrimaryRoots(); });
+
     for (auto& button : g_buttons) {
         Guarded([&] { RefreshButton(button.get()); });
     }
@@ -6886,6 +7199,36 @@ void UpdateAll() {
                                  .c_str()
                            : L"no folder drawn in front of it");
             button->carriesFolder = carries;
+        }
+    }
+
+    // Every folder on other monitors' taskbars too: one with no button there
+    // to sit on or in front of is drawn at the start of the row.
+    g_standaloneFolders.clear();
+    if (g_settings.otherMonitorFolders == L"all") {
+        std::vector<bool> hasMembers(g_settings.folders.size(), false);
+        for (auto& button : g_buttons) {
+            if (button->folder >= 0 &&
+                button->folder < static_cast<int>(hasMembers.size())) {
+                hasMembers[button->folder] = true;
+            }
+        }
+        for (auto& [rootKey, isPrimary] : g_rootIsPrimary) {
+            if (isPrimary) {
+                continue;
+            }
+            for (int folder = 0; folder < static_cast<int>(hasMembers.size());
+                 folder++) {
+                auto key = std::make_pair(folder, rootKey);
+                bool carried = std::any_of(
+                    g_buttons.begin(), g_buttons.end(), [&](auto const& b) {
+                        return b->carriesFolder && b->folder == folder &&
+                               b->rootKey == rootKey;
+                    });
+                if (hasMembers[folder] && !hosts.contains(key) && !carried) {
+                    g_standaloneFolders[rootKey].push_back(folder);
+                }
+            }
         }
     }
 
@@ -6956,7 +7299,7 @@ LRESULT CALLBACK MessageWindowProc(HWND hWnd,
                 ButtonState* button = FindButton(g_menuRequestKey);
                 g_menuRequestKey = nullptr;
                 if (button && button->isHost) {
-                    ShowFolderMenu(button);
+                    ShowFolderMenu(button->folder, button->element.get());
                 }
             });
             return 0;
@@ -6968,6 +7311,10 @@ LRESULT CALLBACK MessageWindowProc(HWND hWnd,
             }
             if (wParam == kTimerDockSettle) {
                 Guarded([] { OnDockSettle(); });
+                return 0;
+            }
+            if (wParam == kTimerMenuClick) {
+                Guarded([] { OnMenuClickTimer(); });
                 return 0;
             }
             break;
@@ -7023,7 +7370,9 @@ void UninitializeForCurrentThread() {
     if (g_hwnd) {
         KillTimer(g_hwnd, kTimerEndBackgroundApps);
         KillTimer(g_hwnd, kTimerDockSettle);
+        KillTimer(g_hwnd, kTimerMenuClick);
     }
+    g_pendingMenuClick = PendingMenuClick{};
     ReleaseEndingProcesses();
 
     if (g_hwnd) {
