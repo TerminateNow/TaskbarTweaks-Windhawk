@@ -2,7 +2,7 @@
 // @id              taskbar-app-folders
 // @name            Taskbar App Folders
 // @description     Group pinned taskbar apps into folders that open a menu of their apps when clicked (Windows 11)
-// @version         1.17
+// @version         1.18
 // @author          TerminateNow
 // @github          https://github.com/TerminateNow
 // @include         explorer.exe
@@ -150,9 +150,17 @@ off (after changing that setting, change any mod setting, or restart Explorer,
 for the docks to follow).
 
 **Dock spacing** is the space above and below the docks, and **Dock corner
-radius** rounds their corners. The taskbar keeps its size, so the space around
-the docks is still the taskbar: clicking there doesn't reach the windows or
-desktop behind it.
+radius** rounds their corners.
+
+The taskbar keeps its size, so by default the space around the docks is still
+the taskbar. Turn on **Click through around the dock** to let clicks there
+reach the windows and desktop behind it. Right-clicking that space showed the
+taskbar's menu (Task Manager, Taskbar settings), so with the option on,
+right-click the arrow that shows hidden tray icons (^) instead. It's Windows'
+own menu once the taskbar has opened it itself since Explorer started (for
+example from a right-click inside a dock, next to its icons), and otherwise a
+copy of it with those two items. On several monitors of the same size, a
+taskbar starts clicking through once the pointer has moved over its icons.
 
 ## Browsers with pinned web apps (PWAs)
 
@@ -274,6 +282,13 @@ Any of those values can be used in the folder's app list. Lines like
     from pinned apps, one for the pinned apps and one for the open apps), and
     one around the system tray. The docks grow and shrink as apps open and
     close.
+- dockClickThrough: false
+  $name: Click through around the dock
+  $description: >-
+    Clicks on the empty space around the docks reach the windows and desktop
+    behind the taskbar. The taskbar's own menu (Task Manager, Taskbar
+    settings) then opens by right-clicking the arrow that shows hidden tray
+    icons. Needs Floating dock.
 - dockTray: true
   $name: Dock for the system tray
   $description: >-
@@ -346,6 +361,7 @@ Any of those values can be used in the folder's app list. Lines like
 #include <windows.graphics.effects.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <atomic>
 #include <map>
@@ -520,6 +536,7 @@ struct Settings {
     // Floating dock.
     bool dock = false;
     bool dockTray = true;
+    bool dockClickThrough = false;
     std::wstring dockBackground;
     winrt::Windows::UI::Color dockColor{0xFF, 0x20, 0x20, 0x20};
     double dockOpacity = 0.6;
@@ -1005,6 +1022,7 @@ Settings LoadSettings() {
 
     settings.dock = Wh_GetIntSetting(L"dock") != 0;
     settings.dockTray = Wh_GetIntSetting(L"dockTray") != 0;
+    settings.dockClickThrough = Wh_GetIntSetting(L"dockClickThrough") != 0;
     settings.dockBackground = Trim(GetStringSetting(L"dockBackground"));
     if (auto color = ParseColor(GetStringSetting(L"dockColor"))) {
         settings.dockColor = *color;
@@ -3854,6 +3872,18 @@ struct SectionsTaskbar {
     winrt::weak_ref<wuxc::Panel> trayDockParent;
     winrt::weak_ref<wuxc::Canvas> trayDockCanvas;
     bool loggedNoTray = false;
+
+    // Clicking through around the dock: the taskbar window, the region set on
+    // it (as the numbers it was made from), the handler learning the window
+    // from the pointer, and the chevron's menu handler.
+    HWND taskbarWnd = nullptr;
+    bool regionApplied = false;
+    std::vector<LONG> appliedRegion;
+    wux::Input::PointerEventHandler learnHandler{nullptr};
+    winrt::weak_ref<wux::FrameworkElement> chevron;
+    wf::TypedEventHandler<wux::UIElement,
+                          wux::Input::ContextRequestedEventArgs>
+        chevronHandler{nullptr};
 };
 
 std::vector<std::unique_ptr<SectionsTaskbar>> g_sectionsTaskbars;
@@ -5391,9 +5421,431 @@ void HideTaskbarBackground(SectionsTaskbar& taskbar) {
     }
 }
 
+////////////////////////////////////////////////////////////////////////////////
+// Clicking through around the dock (dockClickThrough)
+//
+// The taskbar window is cut down to its docks with a window region, so clicks
+// around them reach the windows and desktop behind it. Each SectionsTaskbar's
+// XAML is matched with its taskbar window by size (the island's client size is
+// the XamlRoot's size times its scale), or, when several taskbars have that
+// size, by the window under the pointer the first time it moves over that
+// taskbar's buttons.
+//
+// The empty space was where the taskbar's own menu (Task Manager, Taskbar
+// settings) opened, so right-clicking the tray's chevron opens it instead.
+
+bool IsTaskbarWindowClass(HWND hWnd) {
+    WCHAR className[64];
+    return hWnd && GetClassNameW(hWnd, className, ARRAYSIZE(className)) &&
+           (_wcsicmp(className, L"Shell_TrayWnd") == 0 ||
+            _wcsicmp(className, L"Shell_SecondaryTrayWnd") == 0);
+}
+
+HWND FindIslandWindow(HWND taskbarWnd) {
+    return FindWindowExW(taskbarWnd, nullptr,
+                         L"Windows.UI.Composition.DesktopWindowContentBridge",
+                         nullptr);
+}
+
+// The taskbar window of the root's XamlRoot, by size, if only one fits.
+HWND MatchTaskbarWindowBySize(SectionsTaskbar& taskbar,
+                              wux::FrameworkElement const& root) {
+    auto xamlRoot = root.XamlRoot();
+    if (!xamlRoot) {
+        return nullptr;
+    }
+    auto size = xamlRoot.Size();
+    double scale = xamlRoot.RasterizationScale();
+    if (size.Width <= 0 || size.Height <= 0 || !(scale > 0)) {
+        return nullptr;
+    }
+
+    struct Context {
+        SectionsTaskbar* taskbar;
+        double width;
+        double height;
+        std::vector<HWND> matches;
+    } context{&taskbar, size.Width * scale, size.Height * scale, {}};
+
+    EnumThreadWindows(
+        GetCurrentThreadId(),
+        [](HWND hWnd, LPARAM lParam) -> BOOL {
+            auto* context = reinterpret_cast<Context*>(lParam);
+            if (!IsTaskbarWindowClass(hWnd)) {
+                return TRUE;
+            }
+            // Not one another taskbar already has.
+            for (auto& other : g_sectionsTaskbars) {
+                if (other.get() != context->taskbar &&
+                    other->taskbarWnd == hWnd) {
+                    return TRUE;
+                }
+            }
+            RECT rect;
+            HWND island = FindIslandWindow(hWnd);
+            if (island && GetClientRect(island, &rect) &&
+                std::abs(rect.right - context->width) <= 2 &&
+                std::abs(rect.bottom - context->height) <= 2) {
+                context->matches.push_back(hWnd);
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&context));
+
+    return context.matches.size() == 1 ? context.matches[0] : nullptr;
+}
+
+void StopLearningTaskbarWindow(SectionsTaskbar& taskbar) {
+    if (!taskbar.learnHandler) {
+        return;
+    }
+    if (auto repeater = taskbar.repeater.get()) {
+        Guarded([&] {
+            repeater.RemoveHandler(wux::UIElement::PointerMovedEvent(),
+                                   winrt::box_value(taskbar.learnHandler));
+        });
+    }
+    taskbar.learnHandler = nullptr;
+}
+
+// Learns the taskbar window from the pointer moving over the buttons.
+void StartLearningTaskbarWindow(SectionsTaskbar& taskbar,
+                                wux::FrameworkElement const& repeater) {
+    if (taskbar.learnHandler) {
+        return;
+    }
+
+    void* key = taskbar.key;
+    taskbar.learnHandler = wux::Input::PointerEventHandler(
+        [key](auto const&, wux::Input::PointerRoutedEventArgs const&) {
+            Guarded([&] {
+                SectionsTaskbar* taskbar = FindSectionsTaskbar(key);
+                if (!taskbar || taskbar->taskbarWnd) {
+                    return;
+                }
+                POINT cursor;
+                if (!GetCursorPos(&cursor)) {
+                    return;
+                }
+                HWND hWnd = GetAncestor(WindowFromPoint(cursor), GA_ROOT);
+                if (IsTaskbarWindowClass(hWnd)) {
+                    Wh_Log(L"Taskbar window %p found from the pointer", hWnd);
+                    taskbar->taskbarWnd = hWnd;
+                    ScheduleUpdate();
+                }
+            });
+        });
+    repeater.AddHandler(wux::UIElement::PointerMovedEvent(),
+                        winrt::box_value(taskbar.learnHandler), true);
+}
+
+void ClearClickThrough(SectionsTaskbar& taskbar) {
+    StopLearningTaskbarWindow(taskbar);
+    if (taskbar.regionApplied && taskbar.taskbarWnd &&
+        IsWindow(taskbar.taskbarWnd)) {
+        SetWindowRgn(taskbar.taskbarWnd, nullptr, TRUE);
+    }
+    taskbar.regionApplied = false;
+    taskbar.appliedRegion.clear();
+}
+
+// Cuts the taskbar window down to the docks (and the separator, which sits
+// between them).
+void ApplyClickThrough(SectionsTaskbar& taskbar,
+                       wux::FrameworkElement const& root) {
+    if (!g_settings.dockClickThrough) {
+        ClearClickThrough(taskbar);
+        return;
+    }
+
+    if (taskbar.taskbarWnd && !IsWindow(taskbar.taskbarWnd)) {
+        taskbar.taskbarWnd = nullptr;
+        taskbar.regionApplied = false;
+        taskbar.appliedRegion.clear();
+    }
+    if (!taskbar.taskbarWnd) {
+        taskbar.taskbarWnd = MatchTaskbarWindowBySize(taskbar, root);
+        if (taskbar.taskbarWnd) {
+            Wh_Log(L"Taskbar window %p found by size", taskbar.taskbarWnd);
+        }
+    }
+    if (!taskbar.taskbarWnd) {
+        if (auto repeater = taskbar.repeater.get()) {
+            StartLearningTaskbarWindow(taskbar, repeater);
+        }
+        return;
+    }
+    StopLearningTaskbarWindow(taskbar);
+
+    HWND island = FindIslandWindow(taskbar.taskbarWnd);
+    auto xamlRoot = root.XamlRoot();
+    auto content = xamlRoot ? xamlRoot.Content().try_as<wux::UIElement>()
+                            : nullptr;
+    RECT windowRect, islandRect;
+    if (!island || !content || !GetWindowRect(taskbar.taskbarWnd, &windowRect) ||
+        !GetWindowRect(island, &islandRect)) {
+        return;
+    }
+    double scale = xamlRoot.RasterizationScale();
+    if (!(scale > 0)) {
+        scale = 1;
+    }
+    LONG offsetX = islandRect.left - windowRect.left;
+    LONG offsetY = islandRect.top - windowRect.top;
+
+    // Each shape: left, top, right, bottom in window pixels, and whether it's
+    // rounded like the docks.
+    std::vector<std::array<LONG, 5>> shapes;
+    auto addShape = [&](wux::FrameworkElement const& element, bool rounded) {
+        if (!element || element.Visibility() != wux::Visibility::Visible ||
+            element.ActualWidth() <= 0 || element.ActualHeight() <= 0) {
+            return;
+        }
+        auto bounds = element.TransformToVisual(content).TransformBounds(
+            {0, 0, static_cast<float>(element.ActualWidth()),
+             static_cast<float>(element.ActualHeight())});
+        shapes.push_back({
+            offsetX + static_cast<LONG>(std::floor(bounds.X * scale)),
+            offsetY + static_cast<LONG>(std::floor(bounds.Y * scale)),
+            offsetX + static_cast<LONG>(
+                          std::ceil((bounds.X + bounds.Width) * scale)),
+            offsetY + static_cast<LONG>(
+                          std::ceil((bounds.Y + bounds.Height) * scale)),
+            rounded ? 1 : 0,
+        });
+    };
+
+    for (auto const& weakCanvas : {taskbar.dockCanvas, taskbar.trayDockCanvas}) {
+        if (auto canvas = weakCanvas.get()) {
+            for (auto const& child : canvas.Children()) {
+                addShape(child.try_as<wux::FrameworkElement>(), true);
+            }
+        }
+    }
+    addShape(taskbar.separator.get(), false);
+
+    // With auto-hide, the hidden taskbar is shown again from its top edge,
+    // the part left on the screen.
+    APPBARDATA appBar{sizeof(appBar)};
+    if (!shapes.empty() &&
+        (SHAppBarMessage(ABM_GETSTATE, &appBar) & ABS_AUTOHIDE)) {
+        shapes.push_back({0, 0, windowRect.right - windowRect.left, 2, 0});
+    }
+
+    if (shapes.empty()) {
+        // Nothing to keep: better the whole taskbar than none of it.
+        ClearClickThrough(taskbar);
+        return;
+    }
+
+    LONG radius = static_cast<LONG>(
+        std::lround(g_settings.dockCornerRadius * scale));
+    std::vector<LONG> signature;
+    for (auto const& shape : shapes) {
+        signature.insert(signature.end(), shape.begin(), shape.end());
+    }
+    signature.push_back(radius);
+    if (taskbar.regionApplied && signature == taskbar.appliedRegion) {
+        return;
+    }
+
+    HRGN region = CreateRectRgn(0, 0, 0, 0);
+    if (!region) {
+        return;
+    }
+    for (auto const& shape : shapes) {
+        // A pixel larger than the dock, so that its smooth edge isn't cut.
+        LONG diameter = shape[4] ? 2 * (radius + 1) : 0;
+        HRGN part = diameter > 0
+                        ? CreateRoundRectRgn(shape[0] - 1, shape[1] - 1,
+                                             shape[2] + 2, shape[3] + 2,
+                                             diameter, diameter)
+                        : CreateRectRgn(shape[0], shape[1], shape[2], shape[3]);
+        if (part) {
+            CombineRgn(region, region, part, RGN_OR);
+            DeleteObject(part);
+        }
+    }
+
+    // The window owns the region from here.
+    if (SetWindowRgn(taskbar.taskbarWnd, region, TRUE)) {
+        taskbar.regionApplied = true;
+        taskbar.appliedRegion = std::move(signature);
+    } else {
+        DeleteObject(region);
+    }
+}
+
+// The taskbar's own menu for its empty space, as Taskbar.View.dll shows it.
+// Its last argument isn't documented, so the mod only calls it with the
+// values of a call the taskbar made itself, kept by the hooks below.
+using ContextMenus_ShowTaskbarSettingsContextMenu_t =
+    void(__cdecl*)(wux::FrameworkElement const& target,
+                   void* taskbarSettings,
+                   wux::Input::ContextRequestedEventArgs const& args,
+                   unsigned long long options);
+ContextMenus_ShowTaskbarSettingsContextMenu_t
+    ContextMenus_ShowTaskbarSettingsContextMenu_Original;
+// Newer builds have no TaskbarSettings argument.
+using ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_t =
+    void(__cdecl*)(wux::FrameworkElement const& target,
+                   wux::Input::ContextRequestedEventArgs const& args,
+                   unsigned long long options);
+ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_t
+    ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Original;
+
+struct TaskbarMenuCall {
+    bool captured = false;
+    wf::IInspectable taskbarSettings{nullptr};
+    unsigned long long options = 0;
+};
+TaskbarMenuCall g_taskbarMenuCall;
+
+void __cdecl ContextMenus_ShowTaskbarSettingsContextMenu_Hook(
+    wux::FrameworkElement const& target,
+    void* taskbarSettings,
+    wux::Input::ContextRequestedEventArgs const& args,
+    unsigned long long options) {
+    Guarded([&] {
+        // A TaskbarSettings const& is a pointer to the object's interface
+        // pointer.
+        void* abi = taskbarSettings ? *static_cast<void**>(taskbarSettings)
+                                    : nullptr;
+        if (abi) {
+            winrt::copy_from_abi(g_taskbarMenuCall.taskbarSettings, abi);
+            g_taskbarMenuCall.options = options;
+            g_taskbarMenuCall.captured = true;
+        }
+    });
+    ContextMenus_ShowTaskbarSettingsContextMenu_Original(
+        target, taskbarSettings, args, options);
+}
+
+void __cdecl ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Hook(
+    wux::FrameworkElement const& target,
+    wux::Input::ContextRequestedEventArgs const& args,
+    unsigned long long options) {
+    g_taskbarMenuCall.options = options;
+    g_taskbarMenuCall.captured = true;
+    ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Original(
+        target, args, options);
+}
+
+// The same items as the taskbar's menu, for when its own can't be shown yet.
+void ShowTaskbarMenuCopy(wux::FrameworkElement const& anchor,
+                         wux::Input::ContextRequestedEventArgs const& args) {
+    wuxc::MenuFlyout menu;
+
+    wuxc::MenuFlyoutItem taskManager;
+    taskManager.Text(L"Task Manager");
+    taskManager.Click([](auto const&, auto const&) {
+        ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr,
+                      SW_SHOWNORMAL);
+    });
+    menu.Items().Append(taskManager);
+
+    wuxc::MenuFlyoutSeparator separator;
+    menu.Items().Append(separator);
+
+    wuxc::MenuFlyoutItem settings;
+    settings.Text(L"Taskbar settings");
+    settings.Click([](auto const&, auto const&) {
+        ShellExecuteW(nullptr, L"open", L"ms-settings:taskbar", nullptr,
+                      nullptr, SW_SHOWNORMAL);
+    });
+    menu.Items().Append(settings);
+
+    menu.ShouldConstrainToRootBounds(false);
+    wf::Point point;
+    if (args && args.TryGetPosition(anchor, point)) {
+        menu.ShowAt(anchor, point);
+    } else {
+        wuxc::Primitives::FlyoutShowOptions options;
+        options.Placement(wuxc::Primitives::FlyoutPlacementMode::Top);
+        menu.ShowAt(anchor, options);
+    }
+}
+
+void OnChevronContextRequested(wux::FrameworkElement const& chevron,
+                               wux::Input::ContextRequestedEventArgs const& args) {
+    if (!g_settings.dock || !g_settings.dockClickThrough) {
+        return;
+    }
+    args.Handled(true);
+
+    if (g_taskbarMenuCall.captured) {
+        if (ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Original) {
+            ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Original(
+                chevron, args, g_taskbarMenuCall.options);
+            return;
+        }
+        if (ContextMenus_ShowTaskbarSettingsContextMenu_Original &&
+            g_taskbarMenuCall.taskbarSettings) {
+            ContextMenus_ShowTaskbarSettingsContextMenu_Original(
+                chevron, &g_taskbarMenuCall.taskbarSettings, args,
+                g_taskbarMenuCall.options);
+            return;
+        }
+    }
+
+    ShowTaskbarMenuCopy(chevron, args);
+}
+
+void RemoveChevronMenu(SectionsTaskbar& taskbar) {
+    if (auto chevron = taskbar.chevron.get();
+        chevron && taskbar.chevronHandler) {
+        Guarded([&] {
+            chevron.RemoveHandler(wux::UIElement::ContextRequestedEvent(),
+                                  winrt::box_value(taskbar.chevronHandler));
+        });
+    }
+    taskbar.chevron = nullptr;
+    taskbar.chevronHandler = nullptr;
+}
+
+// While clicking through is on, right-clicking the tray's chevron opens the
+// taskbar's menu.
+void UpdateChevronMenu(SectionsTaskbar& taskbar,
+                       wux::FrameworkElement const& root) {
+    if (!g_settings.dockClickThrough) {
+        RemoveChevronMenu(taskbar);
+        return;
+    }
+
+    if (taskbar.chevron.get()) {
+        return;
+    }
+    RemoveChevronMenu(taskbar);
+
+    auto trayFrame = FindTrayFrame(taskbar, root);
+    auto chevron = trayFrame ? FindDescendantByClassName(
+                                   trayFrame, L"SystemTray.ChevronIconView")
+                             : nullptr;
+    if (!chevron) {
+        return;
+    }
+
+    taskbar.chevronHandler = wf::TypedEventHandler<
+        wux::UIElement, wux::Input::ContextRequestedEventArgs>(
+        [](wux::UIElement const& sender,
+           wux::Input::ContextRequestedEventArgs const& args) {
+            Guarded([&] {
+                OnChevronContextRequested(
+                    sender.as<wux::FrameworkElement>(), args);
+            });
+        });
+    // Seen even if the chevron handles it itself.
+    chevron.AddHandler(wux::UIElement::ContextRequestedEvent(),
+                       winrt::box_value(taskbar.chevronHandler), true);
+    taskbar.chevron = winrt::make_weak(chevron);
+}
+
 void RemoveTrayDock(SectionsTaskbar& taskbar);
 
 void RemoveDock(SectionsTaskbar& taskbar) {
+    ClearClickThrough(taskbar);
+    RemoveChevronMenu(taskbar);
+
     for (auto const& hidden : taskbar.hiddenBackgrounds) {
         if (auto element = hidden.element.get()) {
             Guarded([&] { element.Opacity(hidden.originalOpacity); });
@@ -5780,26 +6232,28 @@ void UpdateDock(SectionsTaskbar& taskbar) {
     auto traySpan = trayFrame ? TraySpan(trayFrame, root) : std::nullopt;
     auto trayCanvas =
         traySpan ? EnsureTrayDockCanvas(taskbar, trayFrame) : nullptr;
-    if (!trayCanvas) {
+    if (trayCanvas) {
+        // From root's coordinates to the tray canvas's.
+        auto toCanvas = root.TransformToVisual(trayCanvas);
+        auto trayLeft = toCanvas.TransformPoint(
+            {static_cast<float>(std::max(gap, traySpan->first - padding)),
+             static_cast<float>(top)});
+        auto trayRight = toCanvas.TransformPoint(
+            {static_cast<float>(
+                 std::min(rootWidth - gap, traySpan->second + padding)),
+             static_cast<float>(top)});
+        FitDockBorders(trayCanvas, {{trayLeft.X, trayRight.X}}, trayLeft.Y,
+                       height, brush, strokeBrush);
+    } else {
         if (g_settings.dockTray && !taskbar.loggedNoTray) {
             taskbar.loggedNoTray = true;
             Wh_Log(L"System tray not found, it gets no dock");
         }
         RemoveTrayDock(taskbar);
-        return;
     }
 
-    // From root's coordinates to the tray canvas's.
-    auto toCanvas = root.TransformToVisual(trayCanvas);
-    auto trayLeft = toCanvas.TransformPoint(
-        {static_cast<float>(std::max(gap, traySpan->first - padding)),
-         static_cast<float>(top)});
-    auto trayRight = toCanvas.TransformPoint(
-        {static_cast<float>(
-             std::min(rootWidth - gap, traySpan->second + padding)),
-         static_cast<float>(top)});
-    FitDockBorders(trayCanvas, {{trayLeft.X, trayRight.X}}, trayLeft.Y,
-                   height, brush, strokeBrush);
+    ApplyClickThrough(taskbar, root);
+    UpdateChevronMenu(taskbar, root);
 }
 
 // Runs a little after the taskbar's layout settles, to catch what changed
@@ -6514,6 +6968,7 @@ void UninitializeForCurrentThread() {
     Guarded([] { TearDownSections(); });
     g_dockBrush = nullptr;
     g_dockBrushMade = false;
+    g_taskbarMenuCall = TaskbarMenuCall{};
 
     for (auto& button : g_buttons) {
         DetachButton(button.get());
@@ -6971,6 +7426,21 @@ bool HookTaskbarViewSymbols(HMODULE module) {
             {LR"(public: virtual int __cdecl winrt::impl::produce<struct winrt::Taskbar::implementation::TaskListButton,struct winrt::Windows::UI::Xaml::Controls::IControlOverrides>::OnPointerCaptureLost(void *))"},
             &TaskListButton_OnPointerCaptureLost_Original,
             TaskListButton_OnPointerCaptureLost_Hook,
+        },
+        // The taskbar's menu for its empty space, for the tray's chevron
+        // while clicking through around the dock. Each build has one of the
+        // two.
+        {
+            {LR"(void __cdecl winrt::Taskbar::implementation::ContextMenus::ShowTaskbarSettingsContextMenu(struct winrt::Windows::UI::Xaml::FrameworkElement const &,struct winrt::WindowsUdk::UI::Shell::TaskbarSettings const &,struct winrt::Windows::UI::Xaml::Input::ContextRequestedEventArgs const &,unsigned __int64))"},
+            &ContextMenus_ShowTaskbarSettingsContextMenu_Original,
+            ContextMenus_ShowTaskbarSettingsContextMenu_Hook,
+            true,
+        },
+        {
+            {LR"(void __cdecl winrt::Taskbar::implementation::ContextMenus::ShowTaskbarSettingsContextMenu(struct winrt::Windows::UI::Xaml::FrameworkElement const &,struct winrt::Windows::UI::Xaml::Input::ContextRequestedEventArgs const &,unsigned __int64))"},
+            &ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Original,
+            ContextMenus_ShowTaskbarSettingsContextMenuNoSettings_Hook,
+            true,
         },
     };
 
