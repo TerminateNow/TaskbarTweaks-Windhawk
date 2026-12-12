@@ -2,7 +2,7 @@
 // @id              taskbar-app-folders
 // @name            Taskbar App Folders
 // @description     Group pinned taskbar apps into folders that open a menu of their apps when clicked (Windows 11)
-// @version         1.21
+// @version         1.22
 // @author          TerminateNow
 // @github          https://github.com/TerminateNow
 // @include         explorer.exe
@@ -76,10 +76,11 @@ listed in more than one folder, the first folder wins.
   marked "Open", or with its window count when it has more than one, for
   example "Open | 2". Clicking it in the menu switches to the window of it
   you used last; double-clicking it opens a new window instead (so a single
-  click waits for the double-click time first). With **Open apps on the
-  monitor with the pointer** (on by default), apps opened from a folder menu,
-  new windows included, open on the monitor the pointer is on; one that opens
-  where it last was anyway is moved there, which you may see happen. In the classic menu, a click
+  click waits for the double-click time first). Apps opened from a folder
+  menu, new windows included, open on the monitor the pointer is on; one that
+  opens where it last was anyway (maximized or fullscreen too) is moved there,
+  which you may see happen. Turn on **Open apps on the monitor they were on
+  last** to leave that to the app instead. In the classic menu, a click
   switches to it. Its Close button (Close all, with more than one window)
   closes its windows. Apps still get to ask about unsaved work. An app that's only
   running in the background or the notification area (system tray) is also
@@ -290,12 +291,13 @@ Any of those values can be used in the folder's app list. Lines like
   $options:
   - all: Every folder, with all its apps
   - hide: No folders
-- launchOnPointerMonitor: true
-  $name: Open apps on the monitor with the pointer
+- launchOnLastMonitor: false
+  $name: Open apps on the monitor they were on last
   $description: >-
-    Apps opened from a folder menu, including new windows of open apps, open
-    on the monitor the pointer is on. If an app opens where it last was
-    anyway, its new window is moved there.
+    Off: apps opened from a folder menu, including new windows of open apps,
+    open on the monitor the pointer is on, and are moved there (maximized or
+    fullscreen too) if they open elsewhere. On: they open wherever the app
+    puts them, usually where it was last.
 - groupOpenApps: true
   $name: Group open apps in the folder menu
   $description: >-
@@ -476,12 +478,12 @@ constexpr UINT_PTR kTimerMenuClick = 3;
 
 // After launching an app from a folder menu, its new window is looked for
 // this often, for this long, to bring it to the monitor the pointer was on
-// (launchOnPointerMonitor). Once found, it's watched a little longer, in case
+// (launchOnLastMonitor off). Once found, it's watched a little longer, in case
 // the app moves it back to where it last was.
 constexpr UINT_PTR kTimerPlaceLaunched = 4;
 constexpr UINT kPlaceLaunchedIntervalMs = 100;
 constexpr ULONGLONG kPlaceLaunchedTimeoutMs = 10000;
-constexpr ULONGLONG kPlaceLaunchedSettleMs = 1500;
+constexpr ULONGLONG kPlaceLaunchedSettleMs = 3000;
 constexpr UINT kEndBackgroundAppsDelayMs = 5000;
 
 // How far the pointer can move between pressing and releasing on a folder for
@@ -1088,7 +1090,7 @@ Settings LoadSettings() {
     settings.classicMenu = GetStringSetting(L"menuStyle") == L"classic";
     settings.groupOpenApps = Wh_GetIntSetting(L"groupOpenApps") != 0;
     settings.launchOnPointerMonitor =
-        Wh_GetIntSetting(L"launchOnPointerMonitor") != 0;
+        Wh_GetIntSetting(L"launchOnLastMonitor") == 0;
     settings.otherMonitorFolders = GetStringSetting(L"otherMonitorFolders");
     if (settings.otherMonitorFolders != L"hide") {
         settings.otherMonitorFolders = L"all";
@@ -2257,11 +2259,30 @@ bool IsLaunchedAppWindow(HWND hWnd) {
 
 // Moves the window to the monitor, at the same place relative to the work
 // area as on its own monitor, kept inside it. A maximized window is maximized
-// there.
+// there, and a fullscreen one (covering its whole monitor) covers that one.
 void MoveWindowToMonitor(HWND hWnd, HMONITOR target) {
     HMONITOR current = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
     if (current == target || IsIconic(hWnd)) {
         return;
+    }
+
+    bool maximized = IsZoomed(hWnd);
+    if (!maximized) {
+        MONITORINFO from{sizeof(from)};
+        MONITORINFO to{sizeof(to)};
+        RECT rect;
+        if (GetMonitorInfoW(current, &from) && GetMonitorInfoW(target, &to) &&
+            GetWindowRect(hWnd, &rect) &&
+            std::abs(rect.left - from.rcMonitor.left) <= 1 &&
+            std::abs(rect.top - from.rcMonitor.top) <= 1 &&
+            std::abs(rect.right - from.rcMonitor.right) <= 1 &&
+            std::abs(rect.bottom - from.rcMonitor.bottom) <= 1) {
+            SetWindowPos(hWnd, nullptr, to.rcMonitor.left, to.rcMonitor.top,
+                         to.rcMonitor.right - to.rcMonitor.left,
+                         to.rcMonitor.bottom - to.rcMonitor.top,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            return;
+        }
     }
 
     MONITORINFO from{sizeof(from)};
@@ -2295,10 +2316,13 @@ void MoveWindowToMonitor(HWND hWnd, HMONITOR target) {
     OffsetRect(&moved, -workspaceX, -workspaceY);
     placement.rcNormalPosition = moved;
     placement.flags = 0;
-    if (placement.showCmd != SW_SHOWMAXIMIZED) {
-        placement.showCmd = SW_SHOWNORMAL;
-    }
+    // A maximized window stays where it is when only its normal position
+    // changes: it's put there unmaximized, then maximized there.
+    placement.showCmd = SW_SHOWNORMAL;
     SetWindowPlacement(hWnd, &placement);
+    if (maximized) {
+        ShowWindow(hWnd, SW_MAXIMIZE);
+    }
 }
 
 void OnPlaceLaunchedTimer() {
@@ -2320,7 +2344,7 @@ void OnPlaceLaunchedTimer() {
         if (MonitorFromWindow(g_launchWatch.window,
                               MONITOR_DEFAULTTONEAREST) !=
                 g_launchWatch.monitor &&
-            g_launchWatch.moves < 3) {
+            g_launchWatch.moves < 4) {
             g_launchWatch.moves++;
             MoveWindowToMonitor(g_launchWatch.window, g_launchWatch.monitor);
         }
