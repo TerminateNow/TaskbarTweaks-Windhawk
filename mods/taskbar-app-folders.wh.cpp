@@ -2,7 +2,7 @@
 // @id              taskbar-app-folders
 // @name            Taskbar App Folders
 // @description     Group pinned taskbar apps into folders that open a menu of their apps when clicked (Windows 11)
-// @version         1.22
+// @version         1.23
 // @author          TerminateNow
 // @github          https://github.com/TerminateNow
 // @include         explorer.exe
@@ -75,13 +75,18 @@ listed in more than one folder, the first folder wins.
 * An open app gets its own taskbar icon and also stays in the folder menu,
   marked "Open", or with its window count when it has more than one, for
   example "Open | 2". Clicking it in the menu switches to the window of it
-  you used last; double-clicking it opens a new window instead (so a single
-  click waits for the double-click time first). Apps opened from a folder
+  you used last, and the menu stays open: click it again to switch to its next
+  window, from the most to the least recently used, and once more after the
+  last one to minimize them all. The menu closes when the pointer leaves it.
+  Double-clicking an open app opens a new window instead (so a single click
+  waits for the double-click time first, and clicks to go through its windows
+  have to be slower than a double-click). Clicking a closed app opens it and
+  closes the menu. Apps opened from a folder
   menu, new windows included, open on the monitor the pointer is on; one that
   opens where it last was anyway (maximized or fullscreen too) is moved there,
   which you may see happen. Turn on **Open apps on the monitor they were on
-  last** to leave that to the app instead. In the classic menu, a click
-  switches to it. Its Close button (Close all, with more than one window)
+  last** to leave that to the app instead. In the classic menu, which
+  closes on every click, a click switches to its most recent window. Its Close button (Close all, with more than one window)
   closes its windows. Apps still get to ask about unsaved work. An app that's only
   running in the background or the notification area (system tray) is also
   marked "Open", and clicking it brings up its window.
@@ -481,6 +486,14 @@ constexpr UINT_PTR kTimerMenuClick = 3;
 // (launchOnLastMonitor off). Once found, it's watched a little longer, in case
 // the app moves it back to where it last was.
 constexpr UINT_PTR kTimerPlaceLaunched = 4;
+
+// The modern folder menu stays open while it's used: it closes once the
+// pointer has been off it this long. After the mod switches windows from it,
+// Windows closing it (the taskbar loses the focus) is cancelled for a moment.
+constexpr UINT_PTR kTimerMenuLeave = 5;
+constexpr UINT kMenuLeaveDelayMs = 400;
+constexpr ULONGLONG kMenuKeepOpenMs = 1000;
+constexpr ULONGLONG kMenuKeepOpenLaunchMs = 3000;
 constexpr UINT kPlaceLaunchedIntervalMs = 100;
 constexpr ULONGLONG kPlaceLaunchedTimeoutMs = 10000;
 constexpr ULONGLONG kPlaceLaunchedSettleMs = 3000;
@@ -3040,27 +3053,78 @@ std::wstring CloseLabel(const MenuEntry& entry) {
                                                               : L"Close";
 }
 
-// Switches to the app's most recently used window: the first of its windows
-// in the z-order, which is the order they were last used in.
-bool FocusRecentWindow(const MenuEntry& entry) {
-    HWND recent = nullptr;
-    for (HWND hWnd = GetTopWindow(nullptr); hWnd && !recent;
+// The windows, most recently used first: in the z-order, which is the order
+// they were last used in.
+std::vector<HWND> WindowsByRecentUse(const std::vector<HWND>& windows) {
+    std::vector<HWND> ordered;
+    for (HWND hWnd = GetTopWindow(nullptr); hWnd;
          hWnd = GetWindow(hWnd, GW_HWNDNEXT)) {
-        if (std::find(entry.windows.begin(), entry.windows.end(), hWnd) !=
-            entry.windows.end()) {
-            recent = hWnd;
+        if (std::find(windows.begin(), windows.end(), hWnd) != windows.end()) {
+            ordered.push_back(hWnd);
         }
     }
-    if (!recent || !IsWindow(recent)) {
+    return ordered;
+}
+
+bool FocusWindow(HWND hWnd) {
+    if (!hWnd || !IsWindow(hWnd)) {
         return false;
     }
+    if (IsIconic(hWnd)) {
+        ShowWindowAsync(hWnd, SW_RESTORE);
+    }
+    if (!SetForegroundWindow(hWnd)) {
+        SwitchToThisWindow(hWnd, TRUE);
+    }
+    return true;
+}
 
-    if (IsIconic(recent)) {
-        ShowWindowAsync(recent, SW_RESTORE);
+// Switches to the app's most recently used window.
+bool FocusRecentWindow(const MenuEntry& entry) {
+    for (HWND hWnd : WindowsByRecentUse(entry.windows)) {
+        if (FocusWindow(hWnd)) {
+            return true;
+        }
     }
-    if (!SetForegroundWindow(recent)) {
-        SwitchToThisWindow(recent, TRUE);
+    return false;
+}
+
+// Clicks on the same open app in a folder menu that stays open go through
+// its windows, most recently used first (in the order when the first click
+// came), then minimize them all. The next click starts over.
+struct WindowCycle {
+    std::wstring appId;
+    std::vector<HWND> windows;
+    size_t next = 0;
+};
+WindowCycle g_windowCycle;
+
+// Returns false if the app has no window to switch to.
+bool CycleEntryWindows(const MenuEntry& entry) {
+    if (g_windowCycle.appId != entry.appId || g_windowCycle.windows.empty()) {
+        g_windowCycle = WindowCycle{};
+        g_windowCycle.appId = entry.appId;
+        g_windowCycle.windows = WindowsByRecentUse(entry.windows);
     }
+    std::erase_if(g_windowCycle.windows,
+                  [](HWND hWnd) { return !IsWindow(hWnd); });
+    if (g_windowCycle.windows.empty()) {
+        g_windowCycle = WindowCycle{};
+        return false;
+    }
+    g_windowCycle.next =
+        std::min(g_windowCycle.next, g_windowCycle.windows.size());
+
+    if (g_windowCycle.next < g_windowCycle.windows.size()) {
+        FocusWindow(g_windowCycle.windows[g_windowCycle.next++]);
+        return true;
+    }
+
+    Wh_Log(L"Minimizing the windows of %s", entry.appId.c_str());
+    for (HWND hWnd : g_windowCycle.windows) {
+        ShowWindowAsync(hWnd, SW_MINIMIZE);
+    }
+    g_windowCycle = WindowCycle{};
     return true;
 }
 
@@ -3087,12 +3151,75 @@ void OpenMenuEntry(const MenuEntry& entry) {
     LaunchApp(entry.appId);
 }
 
+// The modern menu's state while it's open: whether the pointer is on it, how
+// long Windows closing it is cancelled for, and whether the mod is closing it.
+bool g_pointerInMenu = false;
+ULONGLONG g_keepMenuOpenUntil = 0;
+bool g_menuClosingByUs = false;
+
+void KeepMenuOpenFor(ULONGLONG ms) {
+    g_keepMenuOpenUntil = GetTickCount64() + ms;
+}
+
 void HideFolderMenu() {
+    if (g_hwnd) {
+        KillTimer(g_hwnd, kTimerMenuLeave);
+    }
+    g_pointerInMenu = false;
+    g_keepMenuOpenUntil = 0;
     if (g_menuFlyout) {
         auto flyout = g_menuFlyout;
         g_menuFlyout = nullptr;
-        flyout.Hide();
+        g_menuClosingByUs = true;
+        try {
+            flyout.Hide();
+        } catch (...) {
+            g_menuClosingByUs = false;
+            throw;
+        }
+        g_menuClosingByUs = false;
     }
+}
+
+void OnMenuLeaveTimer() {
+    KillTimer(g_hwnd, kTimerMenuLeave);
+    if (!g_pointerInMenu) {
+        HideFolderMenu();
+    }
+}
+
+// The element the menu's area is measured on: its presenter (the whole
+// visible menu) once it's shown, its content until then.
+winrt::weak_ref<wux::FrameworkElement> g_menuArea;
+
+// The menu closes once the pointer has been off it for kMenuLeaveDelayMs.
+// Leaving an element inside the menu (e.g. a row) is reported the same way,
+// so where the pointer is is checked against the menu's area.
+void WatchMenuPointer(wux::UIElement const& element) {
+    element.PointerEntered([](auto const&, auto const&) {
+        g_pointerInMenu = true;
+        if (g_hwnd) {
+            KillTimer(g_hwnd, kTimerMenuLeave);
+        }
+    });
+    element.PointerExited(
+        [](auto const&, wux::Input::PointerRoutedEventArgs const& e) {
+            Guarded([&] {
+                if (auto area = g_menuArea.get()) {
+                    auto position = e.GetCurrentPoint(area).Position();
+                    if (position.X >= 0 && position.Y >= 0 &&
+                        position.X < area.ActualWidth() &&
+                        position.Y < area.ActualHeight()) {
+                        return;
+                    }
+                }
+                g_pointerInMenu = false;
+                if (g_hwnd && g_menuFlyout) {
+                    SetTimer(g_hwnd, kTimerMenuLeave, kMenuLeaveDelayMs,
+                             nullptr);
+                }
+            });
+        });
 }
 
 // Takes a folder menu entry out of its folder, together with its other app IDs
@@ -3245,6 +3372,8 @@ PendingMenuClick g_pendingMenuClick;
 // recently used window, unless a second click follows within the double-click
 // time, which opens a new window instead.
 void OnMenuEntryClicked(const MenuEntry& entry) {
+    // A closed app opens, and the menu closes: it would still list the app
+    // as closed.
     if (!entry.running || !g_hwnd) {
         HideFolderMenu();
         OpenMenuEntry(entry);
@@ -3257,8 +3386,9 @@ void OnMenuEntryClicked(const MenuEntry& entry) {
         now - g_pendingMenuClick.time <= GetDoubleClickTime()) {
         KillTimer(g_hwnd, kTimerMenuClick);
         g_pendingMenuClick = PendingMenuClick{};
-        HideFolderMenu();
+        g_windowCycle = WindowCycle{};
         Wh_Log(L"Opening a new window of %s", entry.appId.c_str());
+        KeepMenuOpenFor(kMenuKeepOpenLaunchMs);
         LaunchApp(entry.appId);
         return;
     }
@@ -3276,8 +3406,14 @@ void OnMenuClickTimer() {
     if (!pending.active) {
         return;
     }
-    HideFolderMenu();
-    OpenMenuEntry(pending.entry);
+
+    // The menu stays open: the click switches to the app's next window, or
+    // minimizes them all after the last one.
+    KeepMenuOpenFor(kMenuKeepOpenMs);
+    if (!CycleEntryWindows(pending.entry)) {
+        HideFolderMenu();
+        OpenMenuEntry(pending.entry);
+    }
 }
 
 void ShowModernMenu(wux::FrameworkElement const& anchor,
@@ -3531,6 +3667,9 @@ void ShowModernMenu(wux::FrameworkElement const& anchor,
         panel.Children().Append(row);
     }
 
+    // A background, so that the whole menu takes the pointer.
+    panel.Background(TransparentBrush());
+
     wuxc::Flyout flyout;
     flyout.Content(panel);
     // The taskbar's XAML island is only as tall as the taskbar, the menu has to
@@ -3539,13 +3678,50 @@ void ShowModernMenu(wux::FrameworkElement const& anchor,
     flyout.Closed([](wf::IInspectable const& sender, auto const&) {
         if (g_menuFlyout && sender == g_menuFlyout) {
             g_menuFlyout = nullptr;
+            g_pointerInMenu = false;
+            if (g_hwnd) {
+                KillTimer(g_hwnd, kTimerMenuLeave);
+            }
         }
+    });
+    // Switching to an app's window takes the focus from the taskbar, which
+    // closes the menu. That's cancelled for a moment after the mod does it,
+    // while the pointer is on the menu.
+    flyout.Closing([](auto const&,
+                      wuxc::Primitives::FlyoutBaseClosingEventArgs const&
+                          args) {
+        if (!g_menuClosingByUs && g_pointerInMenu &&
+            GetTickCount64() < g_keepMenuOpenUntil) {
+            args.Cancel(true);
+        }
+    });
+    // The pointer is watched on the menu's presenter, the whole visible
+    // menu, once it's shown; on the content until then.
+    g_menuArea = winrt::make_weak(panel.as<wux::FrameworkElement>());
+    WatchMenuPointer(panel);
+    flyout.Opened([panel](auto const&, auto const&) {
+        Guarded([&] {
+            auto parent = wux::Media::VisualTreeHelper::GetParent(panel);
+            for (int depth = 0; parent && depth < 8; depth++) {
+                if (auto presenter = parent.try_as<wuxc::FlyoutPresenter>()) {
+                    g_menuArea = winrt::make_weak(
+                        presenter.as<wux::FrameworkElement>());
+                    WatchMenuPointer(presenter);
+                    return;
+                }
+                parent = wux::Media::VisualTreeHelper::GetParent(parent);
+            }
+        });
     });
 
     g_menuFlyout = flyout;
+    g_pointerInMenu = false;
 
     wuxc::Primitives::FlyoutShowOptions options;
     options.Placement(wuxc::Primitives::FlyoutPlacementMode::Top);
+    // Without taking the focus, and closing when the pointer moves away.
+    options.ShowMode(
+        wuxc::Primitives::FlyoutShowMode::TransientWithDismissOnPointerMoveAway);
     flyout.ShowAt(anchor, options);
 }
 
@@ -3686,6 +3862,7 @@ void ShowFolderMenu(int folder, wux::FrameworkElement const& anchor) {
     if (!anchor || folder < 0) {
         return;
     }
+    g_windowCycle = WindowCycle{};
     auto element = anchor;
 
     auto entries = CollectMenuEntries(folder);
@@ -7553,6 +7730,10 @@ LRESULT CALLBACK MessageWindowProc(HWND hWnd,
                 Guarded([] { OnPlaceLaunchedTimer(); });
                 return 0;
             }
+            if (wParam == kTimerMenuLeave) {
+                Guarded([] { OnMenuLeaveTimer(); });
+                return 0;
+            }
             break;
     }
 
@@ -7607,8 +7788,10 @@ void UninitializeForCurrentThread() {
         KillTimer(g_hwnd, kTimerEndBackgroundApps);
         KillTimer(g_hwnd, kTimerDockSettle);
         KillTimer(g_hwnd, kTimerMenuClick);
+        KillTimer(g_hwnd, kTimerMenuLeave);
     }
     g_pendingMenuClick = PendingMenuClick{};
+    g_windowCycle = WindowCycle{};
     StopLaunchWatch();
     ReleaseEndingProcesses();
 
