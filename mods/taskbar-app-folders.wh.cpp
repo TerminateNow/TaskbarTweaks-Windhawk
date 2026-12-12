@@ -2,7 +2,7 @@
 // @id              taskbar-app-folders
 // @name            Taskbar App Folders
 // @description     Group pinned taskbar apps into folders that open a menu of their apps when clicked (Windows 11)
-// @version         1.23
+// @version         1.23.1
 // @author          TerminateNow
 // @github          https://github.com/TerminateNow
 // @include         explorer.exe
@@ -488,10 +488,11 @@ constexpr UINT_PTR kTimerMenuClick = 3;
 constexpr UINT_PTR kTimerPlaceLaunched = 4;
 
 // The modern folder menu stays open while it's used: it closes once the
-// pointer has been off it this long. After the mod switches windows from it,
+// pointer, checked every kMenuPollIntervalMs, has been off it this long. After the mod switches windows from it,
 // Windows closing it (the taskbar loses the focus) is cancelled for a moment.
 constexpr UINT_PTR kTimerMenuLeave = 5;
 constexpr UINT kMenuLeaveDelayMs = 400;
+constexpr UINT kMenuPollIntervalMs = 100;
 constexpr ULONGLONG kMenuKeepOpenMs = 1000;
 constexpr ULONGLONG kMenuKeepOpenLaunchMs = 3000;
 constexpr UINT kPlaceLaunchedIntervalMs = 100;
@@ -3181,26 +3182,123 @@ void HideFolderMenu() {
     }
 }
 
-void OnMenuLeaveTimer() {
-    KillTimer(g_hwnd, kTimerMenuLeave);
-    if (!g_pointerInMenu) {
-        HideFolderMenu();
-    }
-}
-
 // The element the menu's area is measured on: its presenter (the whole
 // visible menu) once it's shown, its content until then.
 winrt::weak_ref<wux::FrameworkElement> g_menuArea;
 
-// The menu closes once the pointer has been off it for kMenuLeaveDelayMs.
-// Leaving an element inside the menu (e.g. a row) is reported the same way,
-// so where the pointer is is checked against the menu's area.
+// The menu's own window (a XAML windowed popup), whether the pointer has been
+// on it, and since when it's been off it.
+HWND g_menuPopupWnd = nullptr;
+bool g_menuEntered = false;
+ULONGLONG g_menuOutsideSince = 0;
+
+// The menu is shown in a popup window of its own, on this thread. It's the
+// smallest visible popup window at least as big as the menu, and not much
+// bigger (it may have room for a shadow).
+HWND FindMenuPopupWindow() {
+    auto area = g_menuArea.get();
+    if (!area || area.ActualWidth() <= 0 || area.ActualHeight() <= 0) {
+        return nullptr;
+    }
+    auto xamlRoot = area.XamlRoot();
+    double scale = xamlRoot ? xamlRoot.RasterizationScale() : 1.0;
+    if (!(scale > 0)) {
+        scale = 1.0;
+    }
+
+    struct Context {
+        LONG width;
+        LONG height;
+        HWND best = nullptr;
+        LONGLONG bestArea = 0;
+    } context{static_cast<LONG>(area.ActualWidth() * scale),
+              static_cast<LONG>(area.ActualHeight() * scale)};
+
+    EnumThreadWindows(
+        GetCurrentThreadId(),
+        [](HWND hWnd, LPARAM lParam) -> BOOL {
+            auto* context = reinterpret_cast<Context*>(lParam);
+            WCHAR className[64];
+            RECT rect;
+            if (!IsWindowVisible(hWnd) ||
+                !GetClassNameW(hWnd, className, ARRAYSIZE(className)) ||
+                !wcsstr(className, L"Popup") || !GetWindowRect(hWnd, &rect)) {
+                return TRUE;
+            }
+            LONG width = rect.right - rect.left;
+            LONG height = rect.bottom - rect.top;
+            if (width < context->width - 2 || height < context->height - 2 ||
+                width > context->width + 120 ||
+                height > context->height + 120) {
+                return TRUE;
+            }
+            LONGLONG area = static_cast<LONGLONG>(width) * height;
+            if (!context->best || area < context->bestArea) {
+                context->best = hWnd;
+                context->bestArea = area;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&context));
+    return context.best;
+}
+
+// Runs every kMenuPollIntervalMs while the modern menu is open. Once the
+// pointer has been on the menu, the menu closes after it's been off it for
+// kMenuLeaveDelayMs. Before that, it's left to the flyout (it closes when the
+// pointer moves away from it and the folder).
+void OnMenuLeaveTimer() {
+    if (!g_menuFlyout) {
+        KillTimer(g_hwnd, kTimerMenuLeave);
+        return;
+    }
+
+    if (!g_menuPopupWnd || !IsWindowVisible(g_menuPopupWnd)) {
+        g_menuPopupWnd = FindMenuPopupWindow();
+        static bool loggedNotFound = false;
+        if (!g_menuPopupWnd && !loggedNotFound && g_menuArea.get()) {
+            loggedNotFound = true;
+            Wh_Log(L"The folder menu's window wasn't found, it may not close "
+                   L"when the pointer leaves it");
+        }
+    }
+
+    bool inside = g_pointerInMenu;
+    if (g_menuPopupWnd) {
+        RECT rect;
+        POINT cursor;
+        if (GetWindowRect(g_menuPopupWnd, &rect) && GetCursorPos(&cursor)) {
+            InflateRect(&rect, 2, 2);
+            inside = PtInRect(&rect, cursor);
+            g_pointerInMenu = inside;
+        }
+    }
+
+    if (inside) {
+        g_menuEntered = true;
+        g_menuOutsideSince = 0;
+        return;
+    }
+    if (!g_menuEntered) {
+        return;
+    }
+
+    ULONGLONG now = GetTickCount64();
+    if (!g_menuOutsideSince) {
+        g_menuOutsideSince = now;
+    } else if (now - g_menuOutsideSince >= kMenuLeaveDelayMs) {
+        HideFolderMenu();
+    }
+}
+
+// Whether the pointer is on the menu, from its events, for when the menu's
+// window isn't found (OnMenuLeaveTimer checks the pointer against that
+// window otherwise). Leaving an element inside the menu (e.g. a row) is
+// reported the same way, so the position is checked against the menu's
+// area.
 void WatchMenuPointer(wux::UIElement const& element) {
     element.PointerEntered([](auto const&, auto const&) {
         g_pointerInMenu = true;
-        if (g_hwnd) {
-            KillTimer(g_hwnd, kTimerMenuLeave);
-        }
     });
     element.PointerExited(
         [](auto const&, wux::Input::PointerRoutedEventArgs const& e) {
@@ -3214,10 +3312,6 @@ void WatchMenuPointer(wux::UIElement const& element) {
                     }
                 }
                 g_pointerInMenu = false;
-                if (g_hwnd && g_menuFlyout) {
-                    SetTimer(g_hwnd, kTimerMenuLeave, kMenuLeaveDelayMs,
-                             nullptr);
-                }
             });
         });
 }
@@ -3716,6 +3810,9 @@ void ShowModernMenu(wux::FrameworkElement const& anchor,
 
     g_menuFlyout = flyout;
     g_pointerInMenu = false;
+    g_menuPopupWnd = nullptr;
+    g_menuEntered = false;
+    g_menuOutsideSince = 0;
 
     wuxc::Primitives::FlyoutShowOptions options;
     options.Placement(wuxc::Primitives::FlyoutPlacementMode::Top);
@@ -3723,6 +3820,10 @@ void ShowModernMenu(wux::FrameworkElement const& anchor,
     options.ShowMode(
         wuxc::Primitives::FlyoutShowMode::TransientWithDismissOnPointerMoveAway);
     flyout.ShowAt(anchor, options);
+
+    if (g_hwnd) {
+        SetTimer(g_hwnd, kTimerMenuLeave, kMenuPollIntervalMs, nullptr);
+    }
 }
 
 void QueueClassicMenu(int folder,
