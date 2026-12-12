@@ -2,7 +2,7 @@
 // @id              taskbar-app-folders
 // @name            Taskbar App Folders
 // @description     Group pinned taskbar apps into folders that open a menu of their apps when clicked (Windows 11)
-// @version         1.23.1
+// @version         1.23.2
 // @author          TerminateNow
 // @github          https://github.com/TerminateNow
 // @include         explorer.exe
@@ -492,7 +492,7 @@ constexpr UINT_PTR kTimerPlaceLaunched = 4;
 // Windows closing it (the taskbar loses the focus) is cancelled for a moment.
 constexpr UINT_PTR kTimerMenuLeave = 5;
 constexpr UINT kMenuLeaveDelayMs = 400;
-constexpr UINT kMenuPollIntervalMs = 100;
+constexpr UINT kMenuPollIntervalMs = 50;
 constexpr ULONGLONG kMenuKeepOpenMs = 1000;
 constexpr ULONGLONG kMenuKeepOpenLaunchMs = 3000;
 constexpr UINT kPlaceLaunchedIntervalMs = 100;
