@@ -2,7 +2,7 @@
 // @id              taskbar-app-folders
 // @name            Taskbar App Folders
 // @description     Group pinned taskbar apps into folders that open a menu of their apps when clicked (Windows 11)
-// @version         1.20
+// @version         1.21
 // @author          TerminateNow
 // @github          https://github.com/TerminateNow
 // @include         explorer.exe
@@ -76,7 +76,10 @@ listed in more than one folder, the first folder wins.
   marked "Open", or with its window count when it has more than one, for
   example "Open | 2". Clicking it in the menu switches to the window of it
   you used last; double-clicking it opens a new window instead (so a single
-  click waits for the double-click time first). In the classic menu, a click
+  click waits for the double-click time first). With **Open apps on the
+  monitor with the pointer** (on by default), apps opened from a folder menu,
+  new windows included, open on the monitor the pointer is on; one that opens
+  where it last was anyway is moved there, which you may see happen. In the classic menu, a click
   switches to it. Its Close button (Close all, with more than one window)
   closes its windows. Apps still get to ask about unsaved work. An app that's only
   running in the background or the notification area (system tray) is also
@@ -287,6 +290,12 @@ Any of those values can be used in the folder's app list. Lines like
   $options:
   - all: Every folder, with all its apps
   - hide: No folders
+- launchOnPointerMonitor: true
+  $name: Open apps on the monitor with the pointer
+  $description: >-
+    Apps opened from a folder menu, including new windows of open apps, open
+    on the monitor the pointer is on. If an app opens where it last was
+    anyway, its new window is moved there.
 - groupOpenApps: true
   $name: Group open apps in the folder menu
   $description: >-
@@ -464,6 +473,15 @@ constexpr UINT kDockSettleDelayMs = 400;
 // A click on an open app in the folder menu waits this timer (the double-click
 // time) for a second click, which opens a new window instead.
 constexpr UINT_PTR kTimerMenuClick = 3;
+
+// After launching an app from a folder menu, its new window is looked for
+// this often, for this long, to bring it to the monitor the pointer was on
+// (launchOnPointerMonitor). Once found, it's watched a little longer, in case
+// the app moves it back to where it last was.
+constexpr UINT_PTR kTimerPlaceLaunched = 4;
+constexpr UINT kPlaceLaunchedIntervalMs = 100;
+constexpr ULONGLONG kPlaceLaunchedTimeoutMs = 10000;
+constexpr ULONGLONG kPlaceLaunchedSettleMs = 1500;
 constexpr UINT kEndBackgroundAppsDelayMs = 5000;
 
 // How far the pointer can move between pressing and releasing on a folder for
@@ -569,6 +587,8 @@ struct Settings {
     bool classicMenu = false;
     // Open apps first in the folder menu, with a separator after them.
     bool groupOpenApps = true;
+    // Open apps from folder menus on the monitor with the pointer.
+    bool launchOnPointerMonitor = true;
     // Folders on other monitors' taskbars: "all" or "hide".
     std::wstring otherMonitorFolders = L"all";
     // Apps listed under Apps with PWAs, normalized like FolderConfig::matchKeys.
@@ -1067,6 +1087,8 @@ Settings LoadSettings() {
     settings.defaultIcon = Trim(GetStringSetting(L"defaultIcon"));
     settings.classicMenu = GetStringSetting(L"menuStyle") == L"classic";
     settings.groupOpenApps = Wh_GetIntSetting(L"groupOpenApps") != 0;
+    settings.launchOnPointerMonitor =
+        Wh_GetIntSetting(L"launchOnPointerMonitor") != 0;
     settings.otherMonitorFolders = GetStringSetting(L"otherMonitorFolders");
     if (settings.otherMonitorFolders != L"hide") {
         settings.otherMonitorFolders = L"all";
@@ -1452,13 +1474,29 @@ const AppInfo& GetAppInfo(const std::wstring& appId) {
 struct LaunchParams {
     std::wstring appId;
     std::wstring shortcutPath;
+    // The monitor to open the app on, or null.
+    HMONITOR monitor = nullptr;
 };
+
+void StartLaunchWatch(const std::wstring& appId, HMONITOR monitor);
 
 // Launches the app the way the taskbar does for a pinned app: through its
 // pinned shortcut when there is one, otherwise through the Start menu's app
 // list or the program's path.
 void LaunchApp(const std::wstring& appId) {
     auto* params = new LaunchParams{appId, GetAppInfo(appId).shortcutPath};
+
+    // The app is asked to open on the monitor the pointer is on, and its new
+    // window is moved there if it opens elsewhere.
+    if (g_settings.launchOnPointerMonitor) {
+        POINT cursor;
+        if (GetCursorPos(&cursor)) {
+            params->monitor =
+                MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+            StartLaunchWatch(appId, params->monitor);
+        }
+    }
+
     HANDLE thread = CreateThread(
         nullptr, 0,
         [](LPVOID lpParam) -> DWORD {
@@ -1485,6 +1523,10 @@ void LaunchApp(const std::wstring& appId) {
                 sei.fMask = SEE_MASK_FLAG_NO_UI;
                 sei.lpFile = target.c_str();
                 sei.nShow = SW_SHOWNORMAL;
+                if (params->monitor) {
+                    sei.fMask |= SEE_MASK_HMONITOR;
+                    sei.hMonitor = params->monitor;
+                }
                 if (ShellExecuteExW(&sei)) {
                     launched = true;
                     break;
@@ -2147,6 +2189,172 @@ bool IsTaskbarStyleWindow(HWND hWnd, DWORD* cloak) {
         *cloak = 0;
     }
     return true;
+}
+
+// A launched app's new window, brought to the monitor the pointer was on.
+struct LaunchWatch {
+    bool active = false;
+    HMONITOR monitor = nullptr;
+    std::wstring appIdLower;
+    std::wstring exePathLower;
+    // Windows that were already open, which aren't the new one.
+    std::vector<HWND> before;
+    ULONGLONG start = 0;
+    HWND window = nullptr;
+    ULONGLONG foundTime = 0;
+    int moves = 0;
+};
+
+LaunchWatch g_launchWatch;
+
+void StopLaunchWatch() {
+    if (g_hwnd) {
+        KillTimer(g_hwnd, kTimerPlaceLaunched);
+    }
+    g_launchWatch = LaunchWatch{};
+}
+
+void StartLaunchWatch(const std::wstring& appId, HMONITOR monitor) {
+    if (!g_hwnd || !monitor) {
+        return;
+    }
+
+    g_launchWatch = LaunchWatch{};
+    g_launchWatch.active = true;
+    g_launchWatch.monitor = monitor;
+    g_launchWatch.appIdLower = ToLower(appId);
+    g_launchWatch.exePathLower = GetAppInfo(appId).exePathLower;
+    g_launchWatch.start = GetTickCount64();
+    EnumWindows(
+        [](HWND hWnd, LPARAM) -> BOOL {
+            g_launchWatch.before.push_back(hWnd);
+            return TRUE;
+        },
+        0);
+    SetTimer(g_hwnd, kTimerPlaceLaunched, kPlaceLaunchedIntervalMs, nullptr);
+}
+
+bool IsLaunchedAppWindow(HWND hWnd) {
+    if (std::find(g_launchWatch.before.begin(), g_launchWatch.before.end(),
+                  hWnd) != g_launchWatch.before.end()) {
+        return false;
+    }
+
+    DWORD cloak;
+    if (!IsTaskbarStyleWindow(hWnd, &cloak) || cloak) {
+        return false;
+    }
+
+    if (GetWindowAppIdLower(hWnd) == g_launchWatch.appIdLower) {
+        return true;
+    }
+
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hWnd, &processId);
+    return !g_launchWatch.exePathLower.empty() &&
+           GetProcessPathLower(processId) == g_launchWatch.exePathLower;
+}
+
+// Moves the window to the monitor, at the same place relative to the work
+// area as on its own monitor, kept inside it. A maximized window is maximized
+// there.
+void MoveWindowToMonitor(HWND hWnd, HMONITOR target) {
+    HMONITOR current = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
+    if (current == target || IsIconic(hWnd)) {
+        return;
+    }
+
+    MONITORINFO from{sizeof(from)};
+    MONITORINFO to{sizeof(to)};
+    MONITORINFO primary{sizeof(primary)};
+    WINDOWPLACEMENT placement{sizeof(placement)};
+    if (!GetMonitorInfoW(current, &from) || !GetMonitorInfoW(target, &to) ||
+        !GetMonitorInfoW(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY),
+                         &primary) ||
+        !GetWindowPlacement(hWnd, &placement)) {
+        return;
+    }
+
+    // The placement's normal position is in workspace coordinates, which
+    // start at the main monitor's work area.
+    LONG workspaceX = primary.rcWork.left - primary.rcMonitor.left;
+    LONG workspaceY = primary.rcWork.top - primary.rcMonitor.top;
+    RECT normal = placement.rcNormalPosition;
+    OffsetRect(&normal, workspaceX, workspaceY);
+
+    LONG width = std::min(normal.right - normal.left,
+                          to.rcWork.right - to.rcWork.left);
+    LONG height = std::min(normal.bottom - normal.top,
+                           to.rcWork.bottom - to.rcWork.top);
+    LONG x = to.rcWork.left + (normal.left - from.rcWork.left);
+    LONG y = to.rcWork.top + (normal.top - from.rcWork.top);
+    x = std::clamp(x, to.rcWork.left, to.rcWork.right - width);
+    y = std::clamp(y, to.rcWork.top, to.rcWork.bottom - height);
+
+    RECT moved{x, y, x + width, y + height};
+    OffsetRect(&moved, -workspaceX, -workspaceY);
+    placement.rcNormalPosition = moved;
+    placement.flags = 0;
+    if (placement.showCmd != SW_SHOWMAXIMIZED) {
+        placement.showCmd = SW_SHOWNORMAL;
+    }
+    SetWindowPlacement(hWnd, &placement);
+}
+
+void OnPlaceLaunchedTimer() {
+    if (!g_launchWatch.active) {
+        StopLaunchWatch();
+        return;
+    }
+
+    ULONGLONG now = GetTickCount64();
+
+    // Found: keep it on the monitor for a moment, in case the app moves it
+    // back to where it last was.
+    if (g_launchWatch.window) {
+        if (!IsWindow(g_launchWatch.window) ||
+            now - g_launchWatch.foundTime > kPlaceLaunchedSettleMs) {
+            StopLaunchWatch();
+            return;
+        }
+        if (MonitorFromWindow(g_launchWatch.window,
+                              MONITOR_DEFAULTTONEAREST) !=
+                g_launchWatch.monitor &&
+            g_launchWatch.moves < 3) {
+            g_launchWatch.moves++;
+            MoveWindowToMonitor(g_launchWatch.window, g_launchWatch.monitor);
+        }
+        return;
+    }
+
+    if (now - g_launchWatch.start > kPlaceLaunchedTimeoutMs) {
+        StopLaunchWatch();
+        return;
+    }
+
+    HWND found = nullptr;
+    EnumWindows(
+        [](HWND hWnd, LPARAM lParam) -> BOOL {
+            if (IsLaunchedAppWindow(hWnd)) {
+                *reinterpret_cast<HWND*>(lParam) = hWnd;
+                return FALSE;
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&found));
+    if (!found) {
+        return;
+    }
+
+    g_launchWatch.window = found;
+    g_launchWatch.foundTime = now;
+    if (MonitorFromWindow(found, MONITOR_DEFAULTTONEAREST) !=
+        g_launchWatch.monitor) {
+        Wh_Log(L"Moving the new window of %s to the pointer's monitor",
+               g_launchWatch.appIdLower.c_str());
+        g_launchWatch.moves++;
+        MoveWindowToMonitor(found, g_launchWatch.monitor);
+    }
 }
 
 bool IsInThisSession(DWORD processId) {
@@ -7317,6 +7525,10 @@ LRESULT CALLBACK MessageWindowProc(HWND hWnd,
                 Guarded([] { OnMenuClickTimer(); });
                 return 0;
             }
+            if (wParam == kTimerPlaceLaunched) {
+                Guarded([] { OnPlaceLaunchedTimer(); });
+                return 0;
+            }
             break;
     }
 
@@ -7373,6 +7585,7 @@ void UninitializeForCurrentThread() {
         KillTimer(g_hwnd, kTimerMenuClick);
     }
     g_pendingMenuClick = PendingMenuClick{};
+    StopLaunchWatch();
     ReleaseEndingProcesses();
 
     if (g_hwnd) {
